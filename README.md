@@ -36,17 +36,16 @@ To guarantee that the plotted transfer curve, the real-time audition engine, the
 * **True Shelf-$Q$ AudioWorklet (`sona-eq`):** Dynamically compiles and loads a stereo **Transposed Direct Form II (TDF-II)** `AudioWorkletProcessor` with 16 ms exponential parameter smoothing ($\tau = 0.016\text{ s}$). Shelf $Q$ and linear pass-filter $Q$ behave identically in both the visual plot and the audio output.
 * **Graceful Native Fallback:** If `AudioWorklet` is blocked or unavailable, SonaDSP automatically falls back to a native `BiquadFilterNode` chain, converts low-pass/high-pass linear $Q$ via $20 \log_{10}(Q)$, and locks the plotted shelf slope so the visual graph remains strictly accurate to the audible filter chain.
 
-### 2. Full 6,000+ AutoEq Library and IEM-as-Target Workbench
+### 2. AutoEq + Squig.link Libraries, Published Targets, and IEM-as-Target Workbench
 * **Live AutoEq Master Indexer:** Fetches and parses the master `INDEX.md` from `jaakkopasanen/AutoEq` (with automatic jsDelivr CDN failover), providing instant search across more than 6,000 measured headphones and IEMs from `oratory1990`, `crinacle` (711 and B&K 5128), `rtings`, and other measurement databases.
 * **Three Load Modes per Entry:**
   * **FR Curve:** Loads the raw frequency response measurement (`.csv`).
   * **+PEQ:** Loads both the measurement curve and the official AutoEq `ParametricEQ.txt` filter bands.
   * **Target:** Loads any headphone or IEM in the AutoEq catalog *as the active target curve*, allowing you to match one transducer's tonal signature to another.
-* **Built-In Synthetic Profiles and Targets:** Includes analytical approximations for reference IEMs (*Simgot EM6L, CrinEar Daybreak, Truthear Hexa, Moondrop Blessing 3, Moondrop Variations, Thieaudio Monarch MkIII, 7Hz Zero:2, Dunu DaVinci, Sennheiser IE 200, Letshuoer S12 Pro, Sony IER-M9, Etymotic ER2XR*) alongside standard acoustic targets:
-  * **JM-1** (Population Average Diffuse Field)
-  * **IEF Neutral 2023**
-  * **Harman IE 2019v2**
-  * **B&K 5128 Diffuse Field**
+* **Squig.link Databases:** A second search tab reads CrinGraph-style reviewer sites (`<site>/data/phone_book.json` plus `<file> L.txt` / `R.txt`). Left and right channels are averaged in dB; dense data is averaged per grid cell instead of decimated. Each entry offers **FR Curve**, **AutoEQ** (load, then fit to the current target with the local solver) and **Target**. Sites that cannot be reached (or that block cross-origin requests) are listed with a retry button, you can add any `https://` squig.link-style site, and an optional user-supplied CORS proxy can be configured. The built-in site list is in `js/squig.js` (`SQUIG_SITES`); rig is only recorded where a site's URL states it.
+* **Published Targets (measured data):** Eight real target curves copied unchanged from AutoEq's `targets/` folder (MIT) live in `js/targets-data.js`: Harman in-ear 2019 (with and without bass shelf), oratory1990 in-ear, AutoEq in-ear, Diffuse Field ISO 11904-1, Diffuse Field GRAS/KEMAR, and Harman over-ear 2018 (with and without bass). They are the default, with the tilt and bass-shelf controls layered on top.
+* **Rig-Mismatch Hint:** When a measurement is known to come from a 5128 rig and the target is defined for a 711-class coupler (or the reverse), a warning appears next to the target selector.
+* **Legacy Approximate Targets and Profiles:** The older analytical targets (*JM-1, IEF Neutral 2023, Harman IE 2019, Diffuse Field 5128*) are Gaussian approximations, not the published data (the Harman approximation differed from the real curve by 3.4 dB RMS, and by up to 19 dB at 20 kHz). They are labelled "(approx.)" and kept so existing sessions and links keep working. Built-in IEM profiles are likewise approximations of reference IEMs (*Simgot EM6L, CrinEar Daybreak, Truthear Hexa, Moondrop Blessing 3, Moondrop Variations, Thieaudio Monarch MkIII, 7Hz Zero:2, Dunu DaVinci, Sennheiser IE 200, Letshuoer S12 Pro, Sony IER-M9, Etymotic ER2XR*). For real data, use the AutoEq or Squig.link search.
 * **Live Target Modifiers:** Continuously adjustable **Spectral Tilt** ($\text{dB/octave}$ pivoted at $1\text{ kHz}$), **Sub-Bass Shelf** ($\text{dB}$ boost below $105\text{ Hz}$), and switchable **$500\text{ Hz}$ / $1\text{ kHz}$ SPL normalization**.
 
 ### 3. Local Coordinate-Descent AutoEQ Solver and AI Controller
@@ -62,7 +61,7 @@ To guarantee that the plotted transfer curve, the real-time audition engine, the
 * **Goertzel LTAS and Dual-Axis 60fps Canvas:** Computes 10-band ISO octave Long-Term Average Spectrum energy on track load and renders a high-DPI 60fps canvas featuring pre/post-EQ 8192-point float FFT spectrum overlays and live **RMS Error vs. Target ($100\text{ Hz}-10\text{ kHz}$)** telemetry.
 
 ### 5. Session Persistence, Undo Stack, and URL Hash Sharing
-* **Serverless Shareable Links (`#s=...`):** Serializes the active IEM, AutoEq GitHub metadata, target curve, tilt/bass modifiers, preamp, and all 10 filter bands into a compact UTF-8 Base64URL hash. Opening a shared link restores the workspace and automatically fetches the corresponding AutoEq measurement from GitHub.
+* **Serverless Shareable Links (`#s=...`):** Serializes the active IEM (AutoEq entry or built-in Squig.link site entry), the target (including where a custom IEM-as-target came from), tilt/bass modifiers, preamp, and all 10 filter bands into a compact UTF-8 Base64URL hash. Opening a link re-fetches the measurements. Link contents are treated as untrusted: target keys are validated, only built-in Squig.link sites and AutoEq paths that pass the path guard are fetched. A custom target loaded from a local file cannot travel in a link, and the app says so when you copy it.
 * **Named Browser Presets and Auto-Save:** Automatically saves the active session to `localStorage` (`sonadsp_session_v1`) and provides a preset manager (`sonadsp_presets_v1`) for storing named configurations.
 * **30-Step Coalesced Undo History:** Full undo support (`Ctrl/Cmd + Z`) across AI generations, AutoEQ runs, preset imports, canvas handle drags, and coalesced slider adjustments.
 
@@ -148,18 +147,34 @@ Open `http://localhost:8080` in any modern Chromium, Firefox, or Safari browser.
 
 ```text
 SonaDSP/
-├── index.html       # Application layout, modals, dual-axis canvas, and styling
+├── index.html            # Application layout, modals, dual-axis canvas
+├── css/style.css         # Material You tokens and Tailwind colour bridge
 ├── js/
-│   └── app.js       # Core DSP engine, AudioWorklet, AutoEq indexer, solvers, parsers, and UI state
-├── LICENSE          # Repository license
-└── README.md        # Project documentation
+│   ├── app.js            # DSP engine, AudioWorklet, AutoEq indexer, solvers, importers, UI state
+│   ├── squig.js          # Squig.link client: phone-book parsing, fetching, resampling (pure, unit-tested)
+│   └── targets-data.js   # Published target curves (AutoEq targets/, MIT)
+├── tests/
+│   ├── data-layer.test.mjs   # Unit tests for squig.js and the target data
+│   └── e2e/                  # jsdom end-to-end tests with a mocked squig.link
+├── package.json          # Test scripts only; the app itself has no build step
+├── LICENSE
+└── README.md
+```
+
+### Tests
+
+```bash
+npm install        # dev dependencies for the tests only (jsdom, esbuild)
+npm test           # unit tests (Node's built-in runner, no dependencies)
+npm run test:e2e   # boots the real app in jsdom against a mocked squig.link
 ```
 
 ---
 
 ## Acknowledgments
 
-* **[AutoEq](https://github.com/jaakkopasanen/AutoEq)** by Jaakko Pasanen for the open-source measurement database and index of 6,000+ headphones and IEMs (`oratory1990`, `crinacle`, `rtings`, and contributors).
+* **[AutoEq](https://github.com/jaakkopasanen/AutoEq)** by Jaakko Pasanen for the open-source measurement database and index of 6,000+ headphones and IEMs (`oratory1990`, `crinacle`, `rtings`, and contributors), and for the published target curves bundled in `js/targets-data.js` (MIT License).
+* **[CrinGraph](https://github.com/mlochbaum/CrinGraph)** and the **[Squiglink](https://squig.link)** community for the measurement-site format, and every reviewer who publishes measurements there. Measurements remain their authors' work; see each site for its terms.
 * **Robert Bristow-Johnson** for the *Audio EQ Cookbook* biquad filter transfer functions.
 * **[CamillaDSP](https://github.com/HEnquist/camilladsp)**, **[Equalizer APO](https://sourceforge.net/projects/equalizerapo/)**, **[Easy Effects](https://github.com/wwmm/easyeffects)**, **[Wavelet](https://github.com/pittvandewitt/Wavelet)**, and **Poweramp** for their respective filter and preset specifications.
 

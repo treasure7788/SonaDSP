@@ -1,4 +1,9 @@
-// SonaDSP 
+// SonaDSP
+import { REAL_TARGETS, TARGET_GRID_POINTS } from './targets-data.js';
+import {
+  SQUIG_SITES, findSite, makeCustomSite, loadPhoneBook, searchEntries, loadMeasurement,
+  parseFrPoints, resampleToGrid, averageCurvesDb, entryToShareTuple, entryFromShareTuple, SquigFetchError
+} from './squig.js';
       // ====================================================================
       // 1. CONSTANTS & LOGARITHMIC FREQUENCY GRID (512 POINTS, 20Hz - 20kHz)
       // ====================================================================
@@ -65,6 +70,11 @@
         const customBassShelf = bassShelfDb / (1 + Math.pow(f / 95, 2.15));
         // User-controlled spectral tilt pivoted at 1000Hz
         const customTilt = tiltDbPerOct * Math.log2(f / 1000);
+
+        if (isRealTarget(targetId)) {
+          // Published target data + the same user tilt / bass-shelf controls as the others
+          return evalRealTargetDb(targetId, f) + customBassShelf + customTilt;
+        }
 
         if (targetId === 'jm1') {
           // JM-1 Population Average Diffuse Field ear-gain + concha dip + user Tilt & Bass Shelf
@@ -261,12 +271,14 @@
         customIemCurve: null,
         customIemName: '',
         activeAutoEqEntry: null, // Holds { name, relPath, source, rig } when an AutoEq GitHub model is loaded
+        activeSquigEntry: null,  // Holds a squig.link catalog entry when a Squig.link measurement is loaded
 
-        targetCurveKey: 'jm1',
+        targetCurveKey: 'real:harman_ie_2019',
         targetCustomCurve: null, // Used when targetCurveKey === 'iem:custom' (AutoEq model set as target)
         targetCustomName: '',
-        targetTiltDbPerOct: -0.8,
-        targetBassShelfDb: 4.5,
+        targetCustomSource: null, // { k: 'ae'|'sq', entry } so a shared link can re-fetch an 'iem:custom' target
+        targetTiltDbPerOct: 0.0, // published targets already contain their own bass shelf
+        targetBassShelfDb: 0.0,
         normFreqHz: 500,
         normRefSpl: 60.0,
 
@@ -326,16 +338,43 @@
         return typeof key === 'string' && key.startsWith('iem:');
       }
 
+      // ---- Published targets (real data, see js/targets-data.js) ----
+      const REAL_TARGET_MAP = new Map(REAL_TARGETS.map((t) => [t.id, t]));
+      const DEFAULT_TARGET_KEY = 'real:harman_ie_2019';
+      const LEGACY_TARGET_KEYS = ['jm1', 'ief2023', 'harman2019', 'df_5128', 'none'];
+
+      function isRealTarget(key) {
+        return typeof key === 'string' && key.startsWith('real:') && REAL_TARGET_MAP.has(key.slice(5));
+      }
+
+      // Stored data sits on the grid f[i] = 20 * 1.01^i, so lookup is an index computation.
+      function evalRealTargetDb(key, f) {
+        const db = REAL_TARGET_MAP.get(key.slice(5)).db;
+        const x = Math.log(f / 20) / Math.log(1.01);
+        if (x <= 0) return db[0];
+        if (x >= TARGET_GRID_POINTS - 1) return db[TARGET_GRID_POINTS - 1];
+        const i = Math.floor(x);
+        return db[i] + (x - i) * (db[i + 1] - db[i]);
+      }
+
+      // Anything arriving from a share link or storage must pass this before it becomes state.
+      function isValidTargetKey(key) {
+        if (typeof key !== 'string') return false;
+        if (LEGACY_TARGET_KEYS.includes(key) || isRealTarget(key)) return true;
+        return isIemTarget(key) && key !== 'iem:custom' && Boolean(BUILTIN_IEM_PROFILES[key.slice(4)]);
+      }
+
       function getTargetLabel() {
         const k = state.targetCurveKey;
         if (k === 'iem:custom') return state.targetCustomName || 'Custom IEM';
         if (isIemTarget(k)) return BUILTIN_IEM_PROFILES[k.slice(4)]?.name || 'IEM';
+        if (isRealTarget(k)) return REAL_TARGET_MAP.get(k.slice(5)).name;
         return k.toUpperCase();
       }
 
       function getTargetDefaults(key) {
         if (key === 'none') return null;
-        if (isIemTarget(key)) return { tilt: 0.0, bass: 0.0 };
+        if (isIemTarget(key) || isRealTarget(key)) return { tilt: 0.0, bass: 0.0 };
         return TARGET_DEFAULTS[key] || { tilt: 0.0, bass: 0.0 };
       }
 
@@ -364,6 +403,68 @@
         if (tiltReadout) tiltReadout.textContent = `${t > 0 ? '+' : ''}${t.toFixed(1)} dB/oct`;
         if (bassSlider) bassSlider.value = b;
         if (bassReadout) bassReadout.textContent = `${b > 0 ? '+' : ''}${b.toFixed(1)} dB`;
+        updateRigHint();
+      }
+
+      function populateRealTargetOptions() {
+        const sel = document.getElementById('targetSelect');
+        if (!sel || sel.querySelector('optgroup[data-real-targets]')) return;
+        const grp = document.createElement('optgroup');
+        grp.label = 'Published targets (measured data)';
+        grp.setAttribute('data-real-targets', '1');
+        REAL_TARGETS.forEach((t) => {
+          const o = document.createElement('option');
+          o.value = `real:${t.id}`;
+          o.textContent = t.name;
+          o.title = `${t.source}. ${t.note}`;
+          grp.appendChild(o);
+        });
+        sel.prepend(grp);
+        if (Array.from(sel.options).some((o) => o.value === state.targetCurveKey)) sel.value = state.targetCurveKey;
+        syncTargetSlidersUi();
+      }
+
+      // ---- Rig-mismatch hint: a 5128 measurement against a 711-type target (or the reverse) ----
+      function rigClassOf(rigString) {
+        const r = String(rigString || '').toLowerCase();
+        if (r.includes('5128')) return '5128';
+        if (r.includes('kemar')) return 'kemar';
+        if (r.includes('711')) return '711';
+        return 'unknown';
+      }
+
+      function currentIemRig() {
+        if (state.selectedIemKey !== 'custom') return 'unknown';
+        const e = state.activeAutoEqEntry || state.activeSquigEntry;
+        return e ? rigClassOf(e.rig) : 'unknown';
+      }
+
+      function currentTargetRig() {
+        const k = state.targetCurveKey;
+        if (isRealTarget(k)) return rigClassOf(REAL_TARGET_MAP.get(k.slice(5)).rig);
+        if (k === 'df_5128') return '5128';
+        if (k === 'iem:custom' && state.targetCustomSource) return rigClassOf(state.targetCustomSource.entry.rig);
+        return 'unknown';
+      }
+
+      function updateRigHint() {
+        let el = document.getElementById('rigHint');
+        const sel = document.getElementById('targetSelect');
+        if (!el && sel) {
+          el = document.createElement('div');
+          el.id = 'rigHint';
+          el.className = 'hidden w-full text-[11px] font-semibold text-[#C97026]';
+          sel.insertAdjacentElement('afterend', el);
+        }
+        if (!el) return;
+        const iem = currentIemRig();
+        const tgt = currentTargetRig();
+        if (iem !== 'unknown' && tgt !== 'unknown' && iem !== tgt) {
+          el.textContent = `Rig mismatch: this measurement is from a ${iem} rig but the target is defined for ${tgt}. The two rigs read differently (mostly above about 2 kHz), so the EQ will be off. Pick a target made for the same rig.`;
+          el.classList.remove('hidden');
+        } else {
+          el.classList.add('hidden');
+        }
       }
 
       function populateIemTargetOptions() {
@@ -395,9 +496,10 @@
         sel.title = APPROX_NOTE;
       }
 
-      function setCustomIemTarget(curve, name) {
+      function setCustomIemTarget(curve, name, source = null) {
         state.targetCustomCurve = curve;
         state.targetCustomName = name;
+        state.targetCustomSource = source;
         state.targetCurveKey = 'iem:custom';
         state.targetTiltDbPerOct = 0.0;
         state.targetBassShelfDb = 0.0;
@@ -409,7 +511,7 @@
           opt.value = 'iem:custom';
           sel.prepend(opt);
         }
-        opt.textContent = `AutoEq target: ${name}`;
+        opt.textContent = `Target: ${name}`;
         sel.value = 'iem:custom';
 
         syncTargetSlidersUi();
@@ -775,7 +877,7 @@
         }
 
         if (asTarget) {
-          setCustomIemTarget(loadedCurve, `${entry.name} (${entry.source})`);
+          setCustomIemTarget(loadedCurve, `${entry.name} (${entry.source})`, { k: 'ae', entry });
           showToast(`Set ${entry.name} as target`);
           return;
         }
@@ -784,6 +886,7 @@
         state.customIemName = `${entry.name} (${entry.source})`;
         state.selectedIemKey = 'custom';
         state.activeAutoEqEntry = entry;
+        state.activeSquigEntry = null;
 
         const sel = document.getElementById('iemSelect');
         let customOpt = sel.querySelector('option[value="custom"]');
@@ -799,6 +902,7 @@
         document.getElementById('btnLoadOfficialAutoEqPeq')?.classList.remove('hidden');
 
         syncWebAudioBiquadNodes();
+        updateRigHint();
 
         if (alsoLoadOfficialPeq) {
           await fetchOfficialAutoEqParametricTxt(entry);
@@ -844,6 +948,347 @@
         showToast(count
           ? `${entry.name}: AutoEq publishes no measurement for this model. Loaded its ${count} official EQ bands; the stock curve is unchanged.`
           : `${entry.name}: AutoEq publishes no measurement and no readable EQ file for this model.`);
+      }
+
+      // ====================================================================
+      // 4b. SQUIG.LINK DATABASES (CrinGraph-style reviewer sites)
+      // Pure logic (phone book parsing, fetching, resampling) lives in js/squig.js and is unit-tested.
+      // ====================================================================
+      const SQUIG_PROXY_KEY = 'sonadsp_squig_proxy_v1';
+      const squigState = {
+        books: new Map(),     // siteId -> { entries, skipped, error }
+        customSites: [],
+        loadingAll: false,
+        tab: 'autoeq'
+      };
+
+      function getSquigProxy() {
+        try { return localStorage.getItem(SQUIG_PROXY_KEY) || ''; } catch (_) { return ''; }
+      }
+
+      function allSquigSites() { return [...SQUIG_SITES, ...squigState.customSites]; }
+      function squigSiteFor(entry) { return allSquigSites().find((s) => s.id === entry.siteId) || findSite(entry.siteId); }
+
+      function describeSquigFailure(err, siteLabel) {
+        if (err instanceof SquigFetchError) {
+          if (err.kind === 'network') return `${siteLabel} could not be reached, or it does not allow cross-origin requests (CORS). A CORS proxy can be set in the Squig.link tab.`;
+          if (err.kind === 'timeout') return `${siteLabel} timed out.`;
+          if (err.kind === 'http') return err.status === 404 ? 'that file was not found on the site.' : `${siteLabel} answered ${err.message}.`;
+          return err.message;
+        }
+        return String((err && err.message) || err);
+      }
+
+      async function ensureSquigBook(site, force = false) {
+        const cached = squigState.books.get(site.id);
+        if (cached && !force && !cached.error) return cached;
+        let rec;
+        try {
+          rec = { ...(await loadPhoneBook(site, { proxy: getSquigProxy() })), error: null };
+        } catch (err) {
+          rec = { entries: [], skipped: 0, error: describeSquigFailure(err, site.label) };
+        }
+        squigState.books.set(site.id, rec);
+        return rec;
+      }
+
+      // Fetches every site's phone book, four at a time, so one slow site cannot stall the rest.
+      async function loadAllSquigBooks(force = false) {
+        if (squigState.loadingAll) return;
+        squigState.loadingAll = true;
+        const sites = allSquigSites().filter((s) => force || !squigState.books.get(s.id) || squigState.books.get(s.id).error);
+        let next = 0;
+        const worker = async () => {
+          while (next < sites.length) {
+            const s = sites[next++];
+            await ensureSquigBook(s, true);
+            updateSquigStatus();
+            renderSquigResults();
+          }
+        };
+        try {
+          await Promise.all(Array.from({ length: Math.min(4, sites.length) }, worker));
+        } finally {
+          squigState.loadingAll = false;
+          updateSquigStatus();
+          renderSquigResults();
+        }
+      }
+
+      async function fetchSquigCurve(entry) {
+        const site = squigSiteFor(entry);
+        if (!site) throw new Error('Unknown Squig.link site.');
+        const { channels } = await loadMeasurement(entry, site, { proxy: getSquigProxy() });
+        const curve = averageCurvesDb(channels.map((pts) => resampleToGrid(pts, LOG_FREQS)));
+        return { curve, channels: channels.length };
+      }
+
+      // mode: 'fr' (load the measurement) | 'solve' (load it, then fit EQ to the current target) | 'target'
+      async function loadModelFromSquig(entry, mode = 'fr') {
+        showToast(`Fetching ${entry.name} from ${entry.source}...`);
+        let res;
+        try {
+          res = await fetchSquigCurve(entry);
+        } catch (err) {
+          console.error('[Squig] load failed', entry, err);
+          showToast(`Could not load ${entry.name}: ${describeSquigFailure(err, entry.source)}`);
+          return false;
+        }
+        const label = `${entry.name} (${entry.source})`;
+
+        if (mode === 'target') {
+          setCustomIemTarget(res.curve, label, { k: 'sq', entry });
+          showToast(`Set ${entry.name} as target`);
+          return true;
+        }
+
+        state.customIemCurve = res.curve;
+        state.customIemName = label;
+        state.selectedIemKey = 'custom';
+        state.activeAutoEqEntry = null;
+        state.activeSquigEntry = entry;
+
+        const sel = document.getElementById('iemSelect');
+        let customOpt = sel.querySelector('option[value="custom"]');
+        if (!customOpt) {
+          customOpt = document.createElement('option');
+          customOpt.value = 'custom';
+          sel.prepend(customOpt);
+        }
+        customOpt.textContent = `Squig: ${label}`;
+        sel.value = 'custom';
+        document.getElementById('activeIemTitleBadge').textContent = label;
+        document.getElementById('btnLoadOfficialAutoEqPeq')?.classList.add('hidden');
+
+        syncWebAudioBiquadNodes();
+        updateRigHint();
+
+        if (mode === 'solve') {
+          runAutoEqSolverToCurrentTarget();
+        } else {
+          showToast(`Loaded ${entry.name} (${res.channels > 1 ? 'L/R averaged' : 'single channel'}) from ${entry.source}`);
+        }
+        return true;
+      }
+
+      // ---- Squig.link tab inside the search popover ----
+      function updateSquigSiteSelect() {
+        const sel = document.getElementById('squigSiteSelect');
+        if (!sel) return;
+        const prev = sel.value || 'all';
+        sel.innerHTML = '<option value="all">All sites</option>';
+        allSquigSites().forEach((s) => {
+          const o = document.createElement('option');
+          o.value = s.id;
+          o.textContent = s.label;
+          sel.appendChild(o);
+        });
+        sel.value = Array.from(sel.options).some((o) => o.value === prev) ? prev : 'all';
+      }
+
+      function updateSquigStatus() {
+        const el = document.getElementById('squigStatus');
+        if (!el) return;
+        const sites = allSquigSites();
+        let ok = 0, entries = 0;
+        const failed = [];
+        sites.forEach((s) => {
+          const b = squigState.books.get(s.id);
+          if (!b) return;
+          if (b.error) failed.push(`${s.label}: ${b.error}`);
+          else { ok++; entries += b.entries.length; }
+        });
+        const pending = sites.length - ok - failed.length;
+        let html = squigState.loadingAll
+          ? `Loading sites… ${ok + failed.length}/${sites.length}`
+          : `${entries.toLocaleString()} measurements from ${ok} of ${sites.length} sites`;
+        if (!squigState.loadingAll && failed.length) {
+          html += ` • <button type="button" id="btnSquigRetry" class="text-[#C84B31] font-bold hover:underline cursor-pointer" title="${escapeHtml(failed.join('\n'))}">${failed.length} unreachable, retry</button>`;
+        }
+        if (!squigState.loadingAll && pending > 0 && ok + failed.length === 0) html = 'Open this tab to load the site list.';
+        el.innerHTML = html;
+      }
+
+      function renderSquigResults() {
+        const box = document.getElementById('squigResultsBox');
+        if (!box) return;
+        const query = (document.getElementById('squigSearchInput')?.value || '').trim();
+        const siteFilter = document.getElementById('squigSiteSelect')?.value || 'all';
+        box.innerHTML = '';
+
+        if (!query && siteFilter === 'all') {
+          box.innerHTML = '<div class="p-4 text-center text-xs font-semibold text-[#5C5852]">Type a model name to search every loaded site, or pick one site to browse it.</div>';
+          return;
+        }
+        const matches = [];
+        for (const [id, book] of squigState.books) {
+          if (siteFilter !== 'all' && id !== siteFilter) continue;
+          matches.push(...searchEntries(book.entries, query, 50 - matches.length));
+          if (matches.length >= 50) break;
+        }
+        if (matches.length === 0) {
+          const loading = squigState.loadingAll ? ' Sites are still loading.' : '';
+          box.innerHTML = `<div class="p-4 text-center text-xs font-semibold text-[#5C5852]">No matching measurements.${loading}</div>`;
+          return;
+        }
+        matches.forEach((item) => {
+          const row = document.createElement('div');
+          row.className = 'px-3 py-2 flex items-center justify-between gap-2 hover:bg-[#F4F0EA] transition';
+          const rigLabel = item.rig === 'unknown' ? 'rig not stated' : `${item.rig} rig`;
+          row.innerHTML = `
+            <div class="min-w-0 flex-1">
+              <div class="text-xs font-bold text-[#1E1D1A] truncate">${escapeHtml(item.name)}</div>
+              <div class="text-[11px] text-[#5C5852] truncate"><strong class="text-[#2E644C]">${escapeHtml(item.source)}</strong> • <span class="font-mono-num">${escapeHtml(rigLabel)}</span></div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" data-mode="fr" class="px-2.5 py-1 rounded-lg bg-[#C84B31] text-[#FBF9F5] text-[11px] font-bold cursor-pointer">FR Curve</button>
+              <button type="button" data-mode="solve" class="px-2 py-1 rounded-lg bg-[#EFEAE1] hover:bg-[#DED8CC] text-[#1E1D1A] text-[11px] font-bold cursor-pointer" title="Load the measurement, then fit EQ bands to the current target with the local solver">AutoEQ</button>
+              <button type="button" data-mode="target" class="px-2 py-1 rounded-lg bg-[#1D5B4C] text-[#FBF9F5] text-[11px] font-bold cursor-pointer" title="Use this measurement as the target curve">Target</button>
+            </div>`;
+          row.querySelectorAll('button[data-mode]').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              loadModelFromSquig(item, btn.getAttribute('data-mode'));
+              document.getElementById('autoEqPopover')?.classList.add('hidden');
+            });
+          });
+          box.appendChild(row);
+        });
+      }
+
+      function setSquigTab(tab) {
+        squigState.tab = tab;
+        const pop = document.getElementById('autoEqPopover');
+        if (!pop) return;
+        pop.querySelectorAll('[data-pane="autoeq"]').forEach((n) => n.classList.toggle('hidden', tab !== 'autoeq'));
+        document.getElementById('squigPanel')?.classList.toggle('hidden', tab !== 'squig');
+        const on = 'bg-[#C84B31] text-[#FBF9F5]', off = 'bg-[#F4F0EA] text-[#1E1D1A]';
+        [['tabAutoEq', 'autoeq'], ['tabSquig', 'squig']].forEach(([id, t]) => {
+          const b = document.getElementById(id);
+          if (!b) return;
+          (t === tab ? on : off).split(' ').forEach((c) => b.classList.add(c));
+          (t === tab ? off : on).split(' ').forEach((c) => b.classList.remove(c));
+        });
+        if (tab === 'squig') {
+          updateSquigSiteSelect();
+          updateSquigStatus();
+          renderSquigResults();
+          if (!squigState.books.size) loadAllSquigBooks();
+        }
+      }
+
+      function injectSquigUi() {
+        const pop = document.getElementById('autoEqPopover');
+        if (!pop || document.getElementById('squigPanel')) return;
+        const kids = Array.from(pop.children);
+        kids.slice(1).forEach((k) => k.setAttribute('data-pane', 'autoeq'));
+
+        const tabs = document.createElement('div');
+        tabs.className = 'flex gap-1.5';
+        tabs.innerHTML = `
+          <button type="button" id="tabAutoEq" class="px-3 py-1 rounded-lg text-xs font-bold cursor-pointer">AutoEq</button>
+          <button type="button" id="tabSquig" class="px-3 py-1 rounded-lg text-xs font-bold cursor-pointer">Squig.link</button>`;
+        kids[0].insertAdjacentElement('afterend', tabs);
+
+        const inputCls = 'bg-[#F4F0EA] border border-[#DED8CC] rounded-xl px-3 py-2 text-sm font-medium text-[#1E1D1A] focus:outline-none focus:border-[#C84B31]';
+        const panel = document.createElement('div');
+        panel.id = 'squigPanel';
+        panel.className = 'hidden space-y-2.5';
+        panel.innerHTML = `
+          <div class="flex gap-2">
+            <input id="squigSearchInput" type="text" placeholder="Type model (e.g. Blessing, Variations, Chu)..." class="flex-1 min-w-0 ${inputCls}" />
+            <select id="squigSiteSelect" class="max-w-[140px] bg-[#F4F0EA] border border-[#DED8CC] rounded-xl px-2.5 py-2 text-xs font-bold text-[#1E1D1A] focus:outline-none"><option value="all">All sites</option></select>
+          </div>
+          <div id="squigStatus" class="text-[11px] font-semibold text-[#5C5852]"></div>
+          <div id="squigResultsBox" class="max-h-60 overflow-y-auto divide-y divide-[#EFEAE1] rounded-xl border border-[#DED8CC] bg-[#FCFBF8]"></div>
+          <div class="space-y-1.5 text-[11px] text-[#5C5852]">
+            <div class="flex gap-1.5">
+              <input id="squigAddSiteInput" type="text" placeholder="Add a site: https://name.squig.link" class="flex-1 min-w-0 ${inputCls} !py-1.5 !text-xs" />
+              <button type="button" id="btnSquigAddSite" class="px-2.5 py-1 rounded-lg bg-[#EFEAE1] hover:bg-[#DED8CC] text-[#1E1D1A] text-[11px] font-bold cursor-pointer">Add</button>
+            </div>
+            <details>
+              <summary class="cursor-pointer font-bold">CORS proxy (optional)</summary>
+              <div class="flex gap-1.5 pt-1.5">
+                <input id="squigProxyInput" type="text" placeholder="https://your-proxy.example/?u={url}" class="flex-1 min-w-0 ${inputCls} !py-1.5 !text-xs" />
+                <button type="button" id="btnSquigSaveProxy" class="px-2.5 py-1 rounded-lg bg-[#EFEAE1] hover:bg-[#DED8CC] text-[#1E1D1A] text-[11px] font-bold cursor-pointer">Save</button>
+              </div>
+              <p class="pt-1">Only needed if a site blocks cross-origin requests. Requests then go through the proxy you choose.</p>
+            </details>
+            <p>Each site's measurements belong to its reviewer; check their terms before redistributing. Rigs differ between sites, so compare like with like.</p>
+          </div>`;
+        pop.appendChild(panel);
+
+        document.getElementById('squigProxyInput').value = getSquigProxy();
+        document.getElementById('tabAutoEq').addEventListener('click', () => setSquigTab('autoeq'));
+        document.getElementById('tabSquig').addEventListener('click', () => setSquigTab('squig'));
+
+        let t = null;
+        document.getElementById('squigSearchInput').addEventListener('input', () => {
+          clearTimeout(t);
+          t = setTimeout(renderSquigResults, 120);
+        });
+        document.getElementById('squigSiteSelect').addEventListener('change', async (e) => {
+          const site = allSquigSites().find((s) => s.id === e.target.value);
+          if (site && (!squigState.books.get(site.id) || squigState.books.get(site.id).error)) {
+            await ensureSquigBook(site, true);
+            updateSquigStatus();
+          }
+          renderSquigResults();
+        });
+        document.getElementById('squigStatus').addEventListener('click', (e) => {
+          if (e.target && e.target.id === 'btnSquigRetry') loadAllSquigBooks(false);
+        });
+        document.getElementById('btnSquigAddSite').addEventListener('click', async () => {
+          const input = document.getElementById('squigAddSiteInput');
+          const site = makeCustomSite(input.value);
+          if (!site) { showToast('Enter an https:// address of a squig.link-style site.'); return; }
+          if (!allSquigSites().some((s) => s.id === site.id)) squigState.customSites.push(site);
+          input.value = '';
+          updateSquigSiteSelect();
+          document.getElementById('squigSiteSelect').value = site.id;
+          const rec = await ensureSquigBook(site, true);
+          updateSquigStatus();
+          renderSquigResults();
+          showToast(rec.error ? `${site.label}: ${rec.error}` : `Added ${site.label} (${rec.entries.length} measurements)`);
+        });
+        document.getElementById('btnSquigSaveProxy').addEventListener('click', () => {
+          const v = document.getElementById('squigProxyInput').value.trim();
+          if (v && !/^https:\/\//i.test(v)) { showToast('The proxy must start with https://'); return; }
+          try { if (v) localStorage.setItem(SQUIG_PROXY_KEY, v); else localStorage.removeItem(SQUIG_PROXY_KEY); } catch (_) {}
+          showToast(v ? 'Proxy saved. Use "retry" to reload sites.' : 'Proxy cleared.');
+        });
+
+        setSquigTab('autoeq');
+      }
+
+      // A shared link can carry a custom (AutoEq / Squig.link) target. Re-fetch it, then re-apply the
+      // sender's tilt and bass shelf, which loading a target resets.
+      async function restoreSharedTarget(ta, tl, bs) {
+        let kind = null, entry = null;
+        if (Array.isArray(ta) && ta[0] === 'ae' && typeof ta[2] === 'string') {
+          kind = 'ae';
+          entry = { name: String(ta[1] || '').slice(0, 120), relPath: ta[2], source: String(ta[3] || 'AutoEq').slice(0, 60), rig: String(ta[4] || 'in-ear').slice(0, 40) };
+        } else if (Array.isArray(ta) && ta[0] === 'sq') {
+          kind = 'sq';
+          entry = entryFromShareTuple(ta.slice(1));
+        }
+        if (!entry) {
+          showToast('This link used a custom target that cannot be restored. Using the default target instead.');
+          state.targetCurveKey = DEFAULT_TARGET_KEY;
+          state.targetTiltDbPerOct = 0;
+          state.targetBassShelfDb = 0;
+          syncAllUiControlsFromState();
+          syncWebAudioBiquadNodes();
+          return;
+        }
+        if (kind === 'ae') await loadModelFromAutoEqGitHub(entry, false, true);
+        else await loadModelFromSquig(entry, 'target');
+        if (state.targetCurveKey === 'iem:custom') {
+          if (Number.isFinite(tl)) state.targetTiltDbPerOct = Math.max(-1.8, Math.min(1.0, Number(tl)));
+          if (Number.isFinite(bs)) state.targetBassShelfDb = Math.max(0, Math.min(12, Number(bs)));
+          syncTargetSlidersUi();
+          syncWebAudioBiquadNodes();
+        }
       }
 
       // ====================================================================
@@ -2855,43 +3300,12 @@
         );
       }
 
+      // Parsing and resampling live in js/squig.js (unit-tested). Dense data is averaged per grid
+      // cell rather than decimated, so measurement noise is not aliased into the 512-point grid.
       function parseMeasurementTextToCurve(rawText) {
-        const lines = rawText.split(/\r?\n/);
-        const pts = [];
-
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i].trim();
-          if (!line || line.startsWith('#') || line.startsWith('*') || line.toLowerCase().startsWith('freq')) continue;
-          const parts = line.split(/[,;\t\s]+/);
-          if (parts.length >= 2) {
-            const f = parseFloat(parts[0]);
-            const db = parseFloat(parts[1]);
-            if (Number.isFinite(f) && Number.isFinite(db) && f >= 15 && f <= 24000) {
-              pts.push({ f, db });
-            }
-          }
-        }
-
+        const pts = parseFrPoints(rawText);
         if (pts.length < 8) return null;
-        pts.sort((a, b) => a.f - b.f);
-
-        const out = new Float32Array(NUM_FREQ_POINTS);
-        for (let i = 0; i < NUM_FREQ_POINTS; i++) {
-          const targetF = LOG_FREQS[i];
-          if (targetF <= pts[0].f) {
-            out[i] = pts[0].db;
-          } else if (targetF >= pts[pts.length - 1].f) {
-            out[i] = pts[pts.length - 1].db;
-          } else {
-            let k = 0;
-            while (k < pts.length - 2 && pts[k + 1].f < targetF) k++;
-            const p0 = pts[k];
-            const p1 = pts[k + 1];
-            const ratio = (targetF - p0.f) / Math.max(1e-6, p1.f - p0.f);
-            out[i] = p0.db + ratio * (p1.db - p0.db);
-          }
-        }
-        return out;
+        return resampleToGrid(pts, LOG_FREQS);
       }
 
       // Thin wrapper kept for the AutoEq "official ParametricEQ.txt" loader. The parsing and the
@@ -4063,7 +4477,7 @@
       document.getElementById('iemSelect').addEventListener('change', (e) => {
         state.selectedIemKey = e.target.value;
         if (state.selectedIemKey !== 'custom') {
-          state.activeAutoEqEntry = null;
+          state.activeAutoEqEntry = null; state.activeSquigEntry = null;
           document.getElementById('btnLoadOfficialAutoEqPeq')?.classList.add('hidden');
           const label = e.target.options[e.target.selectedIndex].text;
           document.getElementById('activeIemTitleBadge').textContent = label;
@@ -4167,7 +4581,7 @@
         state.customIemCurve = curve;
         state.customIemName = file.name.replace(/\.(txt|csv)$/i, '');
         state.selectedIemKey = 'custom';
-        state.activeAutoEqEntry = null;
+        state.activeAutoEqEntry = null; state.activeSquigEntry = null;
         document.getElementById('btnLoadOfficialAutoEqPeq')?.classList.add('hidden');
 
         const sel = document.getElementById('iemSelect');
@@ -5788,8 +6202,17 @@
         if (state.selectedIemKey === 'custom' && state.activeAutoEqEntry) {
           const e = state.activeAutoEqEntry;
           payload.ae = [e.name, e.relPath, e.source, e.rig];
+        } else if (state.selectedIemKey === 'custom' && state.activeSquigEntry && entryToShareTuple(state.activeSquigEntry)) {
+          payload.sq = entryToShareTuple(state.activeSquigEntry);
         } else if (state.selectedIemKey === 'custom' && state.customIemName) {
           payload.cn = state.customIemName;
+        }
+
+        // A custom (IEM-as-target) curve is not in the link itself; carry where it came from instead.
+        if (state.targetCurveKey === 'iem:custom' && state.targetCustomSource) {
+          const s = state.targetCustomSource;
+          if (s.k === 'ae') payload.ta = ['ae', s.entry.name, s.entry.relPath, s.entry.source, s.entry.rig];
+          else if (s.k === 'sq' && entryToShareTuple(s.entry)) payload.ta = ['sq', ...entryToShareTuple(s.entry)];
         }
 
         return encodeBase64Url(JSON.stringify(payload));
@@ -5803,7 +6226,10 @@
           if (pushHistory && state.bands.length > 0) pushEqHistory();
           suppressAutoSave = true;
 
-          if (typeof data.t === 'string') state.targetCurveKey = data.t;
+          // The target key comes from an untrusted link: accept known keys only.
+          let restoreTargetFromSource = false;
+          if (data.t === 'iem:custom') restoreTargetFromSource = true;
+          else if (isValidTargetKey(data.t)) state.targetCurveKey = data.t;
           if (Number.isFinite(data.tl)) state.targetTiltDbPerOct = Math.max(-1.8, Math.min(1.0, Number(data.tl)));
           if (Number.isFinite(data.bs)) state.targetBassShelfDb = Math.max(0, Math.min(12, Number(data.bs)));
           if (data.nf === 500 || data.nf === 1000) state.normFreqHz = data.nf;
@@ -5836,19 +6262,28 @@
               rig: data.ae[3] || 'in-ear'
             };
             state.activeAutoEqEntry = entry;
+            state.activeSquigEntry = null;
             state.customIemName = `${entry.name} (${entry.source})`;
             state.selectedIemKey = 'custom';
             // Fetch FR curve asynchronously without overwriting the unpacked bands
             loadModelFromAutoEqGitHub(entry, false, false);
+          } else if (data.i === 'custom' && Array.isArray(data.sq) && entryFromShareTuple(data.sq)) {
+            const entry = entryFromShareTuple(data.sq);
+            state.activeSquigEntry = entry;
+            state.activeAutoEqEntry = null;
+            state.customIemName = `${entry.name} (${entry.source})`;
+            state.selectedIemKey = 'custom';
+            loadModelFromSquig(entry, 'fr');
           } else if (typeof data.i === 'string' && BUILTIN_IEM_PROFILES[data.i]) {
             state.selectedIemKey = data.i;
-            state.activeAutoEqEntry = null;
+            state.activeAutoEqEntry = null; state.activeSquigEntry = null;
           }
           
           syncAllUiControlsFromState();
           suppressAutoSave = false;
           saveSessionNow();
           setSessionStatusBadge('Loaded from Share Link');
+          if (restoreTargetFromSource) restoreSharedTarget(data.ta, data.tl, data.bs);
           return true;
         } catch (err) {
           suppressAutoSave = false;
@@ -5885,7 +6320,10 @@
           copyTextToClipboard(shareUrl);
         }
         setSessionStatusBadge('Share Link Active');
-        showToast('Copied shareable preset link to clipboard!');
+        const targetNotShared = state.targetCurveKey === 'iem:custom' && !(state.targetCustomSource && (state.targetCustomSource.k === 'ae' || entryToShareTuple(state.targetCustomSource.entry)));
+        showToast(targetNotShared
+          ? 'Link copied, but your custom target came from a local file and is not included. The recipient will get the default target.'
+          : 'Copied shareable preset link to clipboard!');
       }
 
       // ---- LocalStorage Session Persistence ----
@@ -5906,6 +6344,8 @@
           customIemName: state.customIemName,
           customIemCurve: state.selectedIemKey === 'custom' ? serializeCurveArray(state.customIemCurve) : null,
           activeAutoEqEntry: state.activeAutoEqEntry,
+          activeSquigEntry: state.activeSquigEntry,
+          targetCustomSource: state.targetCustomSource,
           targetCurveKey: state.targetCurveKey,
           targetCustomName: state.targetCustomName,
           targetCustomCurve: state.targetCurveKey === 'iem:custom' ? serializeCurveArray(state.targetCustomCurve) : null,
@@ -5954,12 +6394,16 @@
           state.customIemCurve = new Float32Array(snap.customIemCurve);
         }
         state.activeAutoEqEntry = snap.activeAutoEqEntry || null;
+        state.activeSquigEntry = (snap.activeSquigEntry && snap.activeSquigEntry.provider === 'squig' && typeof snap.activeSquigEntry.file === 'string') ? snap.activeSquigEntry : null;
 
-        if (typeof snap.targetCurveKey === 'string') state.targetCurveKey = snap.targetCurveKey;
+        if (typeof snap.targetCurveKey === 'string' && (isValidTargetKey(snap.targetCurveKey) || snap.targetCurveKey === 'iem:custom')) state.targetCurveKey = snap.targetCurveKey;
+        state.targetCustomSource = (snap.targetCustomSource && (snap.targetCustomSource.k === 'ae' || snap.targetCustomSource.k === 'sq') && snap.targetCustomSource.entry) ? snap.targetCustomSource : null;
         if (typeof snap.targetCustomName === 'string') state.targetCustomName = snap.targetCustomName;
         if (Array.isArray(snap.targetCustomCurve) && snap.targetCustomCurve.length === NUM_FREQ_POINTS) {
           state.targetCustomCurve = new Float32Array(snap.targetCustomCurve);
         }
+
+        if (state.targetCurveKey === 'iem:custom' && !state.targetCustomCurve) state.targetCurveKey = DEFAULT_TARGET_KEY; // curve missing from the snapshot
 
         if (Number.isFinite(snap.targetTiltDbPerOct)) state.targetTiltDbPerOct = snap.targetTiltDbPerOct;
         if (Number.isFinite(snap.targetBassShelfDb)) state.targetBassShelfDb = snap.targetBassShelfDb;
@@ -6029,7 +6473,7 @@
               customOpt.value = 'custom';
               iemSel.prepend(customOpt);
             }
-            const prefix = state.activeAutoEqEntry ? 'AutoEq' : 'Imported';
+            const prefix = state.activeAutoEqEntry ? 'AutoEq' : (state.activeSquigEntry ? 'Squig' : 'Imported');
             customOpt.textContent = `${prefix}: ${state.customIemName || 'Custom IEM'}`;
             iemSel.value = 'custom';
             document.getElementById('activeIemTitleBadge').textContent = state.customIemName || 'Custom IEM';
@@ -6057,7 +6501,7 @@
               opt.value = 'iem:custom';
               targetSel.prepend(opt);
             }
-            opt.textContent = `AutoEq target: ${state.targetCustomName || 'Custom'}`;
+            opt.textContent = `Target: ${state.targetCustomName || 'Custom'}`;
           }
           targetSel.value = state.targetCurveKey;
         }
@@ -6319,6 +6763,8 @@
         injectPresetsAndShareUi();
         labelApproximateIemProfiles();
         populateIemTargetOptions();
+        populateRealTargetOptions();
+        injectSquigUi();
 
         // Priority 1: Shared URL hash (#s=...) | Priority 2: Previous localStorage session
         const loadedFromHash = tryRestoreFromUrlHash(false);
