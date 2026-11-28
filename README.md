@@ -49,7 +49,14 @@ To guarantee that the plotted transfer curve, the real-time audition engine, the
 * **Live Target Modifiers:** Continuously adjustable **Spectral Tilt** ($\text{dB/octave}$ pivoted at $1\text{ kHz}$), **Sub-Bass Shelf** ($\text{dB}$ boost below $105\text{ Hz}$), and switchable **$500\text{ Hz}$ / $1\text{ kHz}$ SPL normalization**.
 
 ### 3. Local Coordinate-Descent AutoEQ Solver and AI Controller
-* **Iterative Parametric Curve Fitter (`fitParametricEq`):** Fits up to 10 parametric bands (peaking and low/high shelves) across a 512-point logarithmic grid ($20\text{ Hz} - 20\text{ kHz}$). Uses greedy residual peak placement followed by cyclic coordinate descent across frequency (octaves), $\log_2(Q)$, and gain ($\pm 15\text{ dB}$) with multi-pass refinement.
+* **Weighted, Noise-Aware Curve Fitter (`js/solver.js`):** Fits up to 10 parametric bands (peaking and low/high shelves) across the 512-point logarithmic grid with greedy placement and cyclic coordinate descent over frequency, $\log_2(Q)$ and gain. Measurements above about 8 kHz and below about 50 Hz vary most from ear to ear and seal to seal, so the fitter does not try to reproduce them exactly:
+  * the error curve is smoothed first ($1/12$ octave up to 2 kHz, widening to $1/3$ octave by 10 kHz);
+  * the fit is weighted by frequency (sub-bass and treble count for less);
+  * peaking $Q$ is limited to 0.35-6 (3 below 150 Hz, 2.5 above 10 kHz), shelf $Q$ to 0.35-1.0, cuts to 15 dB and boosts to 9 dB (3 dB in the treble in *Gentle* mode, which also caps what a high shelf may do at the top);
+  * bands that barely help are pruned, which also removes opposite-sign "doublets";
+  * it runs at a fixed 48 kHz design rate, so results do not depend on the visitor's sound card, and yields to the browser while working, so the page stays responsive. A newer request cancels an older one.
+
+  Two settings sit beside the **AutoEQ to Target** button: **Bands** (2-10) and **Treble** (*Gentle*, *Off* leaves everything above about 10 kHz alone, *Full* fits the top end as measured). The toast after a solve reports the band count and the error before and after (RMS, 100 Hz-10 kHz). On synthetic noisy inputs this replaces the old behaviour of filling measurement noise with $Q$ 6-18 bands (for example, noise alone now yields 0 bands instead of 8) and cuts the headroom cost of treble artefacts. The file importers (GraphicEQ, impulse response) still use the exact, unweighted fitter, because there the input is the response the user wants.
 * **Natural-Language AI Acoustic Controller:**
   * **LLM API Mode:** Connects to any OpenAI-compatible chat completions endpoint (`gpt-4o`, local Ollama, LM Studio, etc.). Transmits the user prompt, active target parameters, 10-band ISO octave target error deltas, and the loaded audio track's **Long-Term Average Spectrum (LTAS)** to generate context-aware parametric filters with per-band engineering rationales.
   * **Offline Acoustic Solver Fallback:** Operates without an API key by parsing natural-language descriptors (*"warm sub-bass"*, *"remove 240Hz mud"*, *"tame 4.5kHz glare"*, *"forward vocals"*, *"11kHz air"*) into target-shaping filters before running the local coordinate-descent optimizer.
@@ -151,10 +158,12 @@ SonaDSP/
 ├── css/style.css         # Material You tokens and Tailwind colour bridge
 ├── js/
 │   ├── app.js            # DSP engine, AudioWorklet, AutoEq indexer, solvers, importers, UI state
+│   ├── solver.js         # AutoEQ fitter: smoothing, weighting, limits, pruning, async (pure, unit-tested)
 │   ├── squig.js          # Squig.link client: phone-book parsing, fetching, resampling (pure, unit-tested)
 │   └── targets-data.js   # Published target curves (AutoEq targets/, MIT)
 ├── tests/
 │   ├── data-layer.test.mjs   # Unit tests for squig.js and the target data
+│   ├── solver.test.mjs       # Unit tests for solver.js (independent RBJ evaluator)
 │   └── e2e/                  # jsdom end-to-end tests with a mocked squig.link
 ├── package.json          # Test scripts only; the app itself has no build step
 ├── LICENSE
