@@ -150,6 +150,7 @@ function parsePhoneBook(json, site) {
       files.forEach((file, i) => {
         let variant = suffixes[i] || "";
         if (!variant && files.length > 1 && i > 0) variant = file;
+        variant = variant.replace(/^\(\s*(.*?)\s*\)$/, "$1");
         entries.push({
           provider: "squig",
           siteId: site.id,
@@ -592,6 +593,163 @@ async function fitParametricEqAsync(desiredDb, grid, evalBand, options = {}, { s
       t0 = now();
     }
   }
+}
+
+// js/intent.js
+var MAX_SHAPING_DB = 12;
+var DESCRIPTORS = [
+  // ---- unwanted (cut) ----
+  { words: ["mud", "muddy", "muddiness", "bloat", "bloated", "bloom", "congested"], kind: "complaint", type: "peaking", f: 240, g: 2, q: 1.3, label: "mud" },
+  { words: ["boomy", "boom", "boominess", "bass bleed", "bloated bass"], kind: "complaint", type: "peaking", f: 120, g: 2.5, q: 1, label: "boominess" },
+  { words: ["boxy", "boxiness"], kind: "complaint", type: "peaking", f: 400, g: 2, q: 1.5, label: "boxiness" },
+  { words: ["honky", "nasal", "cupped"], kind: "complaint", type: "peaking", f: 1e3, g: 2, q: 1.8, label: "honk" },
+  { words: ["shouty", "shout", "aggressive mids"], kind: "complaint", type: "peaking", f: 2800, g: 2.5, q: 2, label: "shout" },
+  { words: ["harsh", "harshness", "glare", "glaring", "abrasive", "fatiguing", "fatigue", "edgy"], kind: "complaint", type: "peaking", f: 4500, g: 3, q: 2.5, label: "harshness" },
+  { words: ["sibilance", "sibilant", "sibilants", "essy", "sss"], kind: "complaint", type: "peaking", f: 6800, g: 3, q: 3, label: "sibilance" },
+  { words: ["shrill", "piercing", "tinny", "bright", "brightness", "sharp", "spiky"], kind: "complaint", type: "peaking", f: 6e3, g: 2.5, q: 1.5, label: "brightness" },
+  // ---- missing (boost) ----
+  { words: ["thin", "lean", "weak", "anemic", "hollow"], kind: "wish", type: "lowshelf", f: 200, g: 2, q: 0.71, label: "body" },
+  { words: ["dark", "dull", "veiled", "muffled", "muted", "rolled off", "lifeless"], kind: "wish", type: "highshelf", f: 7e3, g: 3, q: 0.71, label: "treble" },
+  { words: ["recessed", "distant", "buried"], kind: "wish", type: "peaking", f: 2e3, g: 2, q: 1.2, label: "vocal presence" },
+  // ---- wanted (boost) ----
+  { words: ["sub bass", "sub-bass", "subbass", "rumble", "slam", "impact", "deep bass"], kind: "wish", type: "lowshelf", f: 70, g: 3, q: 0.71, label: "sub-bass" },
+  { words: ["bass", "low end", "lows", "punch", "punchy", "bass boost"], kind: "wish", type: "lowshelf", f: 120, g: 2.5, q: 0.71, label: "bass" },
+  { words: ["warm", "warmth", "warmer", "body", "full", "fuller", "thick", "thicker", "lush"], kind: "wish", type: "lowshelf", f: 180, g: 2, q: 0.71, label: "warmth" },
+  { words: ["vocal", "vocals", "voice", "voices", "forward", "presence", "clarity", "intimate", "mids", "midrange"], kind: "wish", type: "peaking", f: 2e3, g: 2, q: 1.2, label: "vocal presence" },
+  { words: ["treble", "highs", "detail", "detailed", "brighter", "sparkle", "sparkly", "crisp", "crisper"], kind: "wish", type: "highshelf", f: 7e3, g: 2.5, q: 0.71, label: "treble" },
+  { words: ["air", "airy", "airier", "open", "openness", "extension", "shimmer"], kind: "wish", type: "highshelf", f: 11e3, g: 2.5, q: 0.71, label: "air" }
+];
+var BOOST_WORDS = ["more", "boost", "boosted", "increase", "add", "lift", "raise", "bump", "extra", "enhance", "emphasize", "emphasise", "stronger", "turn up", "dial up", "bring out", "push", "warmer", "brighter", "fuller", "airier", "thicker", "crisper"];
+var CUT_WORDS = ["less", "reduce", "reduced", "lower", "lowered", "tame", "tone down", "decrease", "cut", "remove", "minimize", "minimise", "avoid", "no", "not", "without", "too much", "soften", "pull back", "back off", "dial down", "turn down", "notch", "dip", "attenuate", "smooth", "smoother", "less of"];
+var WANT_MORE_PHRASES = /\b(not enough|too little|too few|lacking|lacks|lack of|needs? more|want more|could use more|a bit more|a little more|slightly more|missing)\b/g;
+var SLIGHT = /\b(slightly|a bit|a little|little|subtle|subtly|gently|mild|mildly|touch of|hint of)\b/;
+var STRONG = /\b(a lot|lots|strongly|significantly|heavily|heavy|massively|really|very|way)\b/;
+var NARROW = /\b(narrow|narrowly|surgical|surgically|notch|precise)\b/;
+var BROAD = /\b(broad|broadly|wide|wider|gentle slope|smooth)\b/;
+var SHELF = /\b(shelf|shelving)\b/;
+var escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+var wordRe = (w) => new RegExp(`(?<![a-z0-9])${escapeRe(w).replace(/\\ /g, "[\\s-]+")}(?![a-z0-9])`);
+var hasWord = (text, list) => list.some((w) => wordRe(w).test(text));
+function extractFrequencyHz(text) {
+  text = String(text).toLowerCase();
+  const out = [];
+  const re = /(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*(k)?\s*hz(?![a-z])|(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*k(?![a-z0-9])/g;
+  let m;
+  while (m = re.exec(text)) {
+    const num = parseFloat(m[1] !== void 0 ? m[1] : m[3]);
+    const hz = m[2] || m[3] !== void 0 ? num * 1e3 : num;
+    if (Number.isFinite(hz) && hz >= 20 && hz <= 2e4) out.push(hz);
+  }
+  return out;
+}
+function extractDb(text) {
+  text = String(text).toLowerCase().replace(/−/g, "-");
+  const m = /([+\-−]?)\s*(\d+(?:\.\d+)?)\s*db(?![a-z])/.exec(text);
+  if (!m) return null;
+  const mag = parseFloat(m[2]);
+  if (!Number.isFinite(mag)) return null;
+  return { magnitude: mag, explicitSign: m[1] === "" ? 0 : m[1] === "+" ? 1 : -1 };
+}
+var clamp2 = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+var round1 = (v) => Math.round(v * 10) / 10;
+function splitClauses(text) {
+  return text.split(/(?<!\d)\.(?!\d)|[;\n!?]+|,|\band\b|\bbut\b|\bwhile\b|\bthen\b|\bplus\b|&/).map((s) => s.trim()).filter(Boolean);
+}
+function parsePromptIntent(promptText) {
+  const raw = String(promptText || "").slice(0, 600).toLowerCase().replace(/−/g, "-");
+  const text = raw.replace(WANT_MORE_PHRASES, " more ");
+  const shaping = [];
+  const understood = [];
+  const unrecognized = [];
+  for (const clause of splitClauses(text)) {
+    const freqs = extractFrequencyHz(clause);
+    const db = extractDb(clause);
+    const wantsBoost = hasWord(clause, BOOST_WORDS);
+    const wantsCut = hasWord(clause, CUT_WORDS);
+    const hits = [];
+    for (const d of DESCRIPTORS) {
+      for (const w of d.words) {
+        const m = wordRe(w).exec(clause);
+        if (m) hits.push({ d, start: m.index, end: m.index + m[0].length });
+      }
+    }
+    const kept = hits.filter((h) => !hits.some((o) => o.d !== h.d && o.start <= h.start && o.end >= h.end && o.end - o.start > h.end - h.start));
+    const matched = [];
+    for (const h of kept.slice().sort((a, b) => a.start - b.start)) if (!matched.includes(h.d)) matched.push(h.d);
+    const longest = kept.reduce((best, h) => !best || h.end - h.start > best.end - best.start ? h : best, null);
+    const primary = longest ? longest.d : null;
+    let scale = 1;
+    if (SLIGHT.test(clause)) scale = 0.5;
+    else if (STRONG.test(clause)) scale = 1.6;
+    const make = (d, directionSign, freqOverride, useDb) => {
+      const f = freqOverride || d.f;
+      let gain;
+      if (db && useDb) {
+        const sign = db.explicitSign !== 0 ? db.explicitSign : directionSign;
+        gain = sign * db.magnitude;
+      } else {
+        gain = directionSign * d.g * scale;
+      }
+      gain = clamp2(round1(gain), -MAX_SHAPING_DB, MAX_SHAPING_DB);
+      let type = d.type;
+      let q = d.q;
+      if (freqOverride && SHELF.test(clause)) type = f < 1e3 ? "lowshelf" : "highshelf";
+      if (type === "peaking") q = NARROW.test(clause) ? 4 : BROAD.test(clause) ? 0.7 : d.q;
+      if (type !== "peaking") q = 0.71;
+      if (gain === 0) return null;
+      return { filterType: type, frequency: Math.round(f), gain, Q: q, label: d.label };
+    };
+    if (matched.length) {
+      for (const d of matched) {
+        const sign = d.kind === "complaint" ? wantsBoost && !wantsCut ? 1 : -1 : wantsBoost ? 1 : wantsCut ? -1 : 1;
+        const isPrimary = d === primary;
+        const band = make(d, sign, isPrimary && freqs.length ? freqs[0] : 0, isPrimary);
+        if (!band) continue;
+        shaping.push(band);
+        understood.push(`${band.gain > 0 ? "+" : ""}${band.gain} dB ${band.filterType === "peaking" ? "" : band.filterType.replace("shelf", " shelf") + " "}at ${band.frequency} Hz (${d.label})`.replace("  ", " "));
+      }
+      continue;
+    }
+    const direction = db && db.explicitSign !== 0 ? db.explicitSign : wantsBoost && !wantsCut ? 1 : wantsCut && !wantsBoost ? -1 : 0;
+    if (freqs.length && direction !== 0) {
+      const type = SHELF.test(clause) ? freqs[0] < 1e3 ? "lowshelf" : "highshelf" : "peaking";
+      const mag = db ? db.magnitude : 3 * scale;
+      const sign = direction;
+      const gain = clamp2(round1(sign * mag), -MAX_SHAPING_DB, MAX_SHAPING_DB);
+      const q = type !== "peaking" ? 0.71 : NARROW.test(clause) ? 4 : BROAD.test(clause) ? 0.7 : 1.4;
+      shaping.push({ filterType: type, frequency: Math.round(freqs[0]), gain, Q: q, label: "requested" });
+      understood.push(`${gain > 0 ? "+" : ""}${gain} dB ${type === "peaking" ? "" : type.replace("shelf", " shelf") + " "}at ${Math.round(freqs[0])} Hz`.replace("  ", " "));
+      continue;
+    }
+    unrecognized.push(clause);
+  }
+  return { shaping, understood, unrecognized };
+}
+function sanitizeAiBands(rawBands, { types, maxBands = 10, gainLimit = 15 } = {}) {
+  const bands = [];
+  let dropped = 0;
+  if (!Array.isArray(rawBands)) return { bands, dropped: 0 };
+  for (const b of rawBands) {
+    if (bands.length >= maxBands) {
+      dropped++;
+      continue;
+    }
+    const type = b && typeof b.filterType === "string" ? b.filterType : "";
+    const f = Number(b && b.frequency), g = Number(b && b.gain), q = Number(b && b.Q);
+    const isPass = type === "lowpass" || type === "highpass";
+    if (!types.includes(type) || !Number.isFinite(f) || f < 20 || f > 2e4 || !isPass && !Number.isFinite(g)) {
+      dropped++;
+      continue;
+    }
+    bands.push({
+      filterType: type,
+      frequency: Math.round(f),
+      gain: isPass ? 0 : Number(clamp2(g, -gainLimit, gainLimit).toFixed(1)),
+      Q: Number(clamp2(Number.isFinite(q) && q > 0 ? q : 1, 0.1, 18).toFixed(2)),
+      rationale: typeof b.rationale === "string" && b.rationale.trim() ? b.rationale.trim().slice(0, 200) : "AI parametric filter"
+    });
+  }
+  return { bands, dropped };
 }
 
 // js/app.js
@@ -2039,6 +2197,9 @@ function sonaEqWorkletBody() {
           clq: 0,
           cg: 0,
           // smoothed current values
+          tm: 0,
+          cm: 0,
+          // pass filters: target / current wet-dry mix (crossfade)
           z: new Float64Array(4)
           // TDF-II state, 2 channels x (z1, z2)
         });
@@ -2058,6 +2219,7 @@ function sonaEqWorkletBody() {
         if (!p) {
           b.active = false;
           b.tg = 0;
+          b.tm = 0;
           continue;
         }
         const pass = p.t === "lowpass" || p.t === "highpass";
@@ -2068,11 +2230,15 @@ function sonaEqWorkletBody() {
         b.tlf = Math.log(p.f);
         b.tlq = Math.log(p.q);
         b.tg = p.a && !pass ? p.g : 0;
+        b.tm = p.a && pass ? 1 : 0;
         if (snap || typeChanged || !wasActive) {
           b.clf = b.tlf;
           b.clq = b.tlq;
         }
-        if (snap) b.cg = b.tg;
+        if (snap) {
+          b.cg = b.tg;
+          b.cm = b.tm;
+        }
       }
     }
     process(inputs, outputs) {
@@ -2093,7 +2259,11 @@ function sonaEqWorkletBody() {
         b.clq += (b.tlq - b.clq) * k;
         b.cg += (b.tg - b.cg) * k;
         if (Math.abs(b.tg - b.cg) < 1e-4) b.cg = b.tg;
-        const idle = pass ? !b.active : b.tg === 0 && b.cg === 0;
+        const m0 = b.cm;
+        b.cm += (b.tm - b.cm) * k;
+        if (Math.abs(b.tm - b.cm) < 1e-4) b.cm = b.tm;
+        const m1 = b.cm;
+        const idle = pass ? b.tm === 0 && b.cm === 0 : b.tg === 0 && b.cg === 0;
         if (idle) {
           b.z.fill(0);
           continue;
@@ -2105,12 +2275,23 @@ function sonaEqWorkletBody() {
           const x = output[ch];
           let z1 = b.z[ch * 2];
           let z2 = b.z[ch * 2 + 1];
-          for (let n = 0; n < len; n++) {
-            const xn = x[n];
-            const y = b0 * xn + z1;
-            z1 = b1 * xn - a1 * y + z2;
-            z2 = b2 * xn - a2 * y;
-            x[n] = y;
+          if (pass && (m0 !== 1 || m1 !== 1)) {
+            const dm = (m1 - m0) / len;
+            for (let n = 0; n < len; n++) {
+              const xn = x[n];
+              const y = b0 * xn + z1;
+              z1 = b1 * xn - a1 * y + z2;
+              z2 = b2 * xn - a2 * y;
+              x[n] = xn + (y - xn) * (m0 + dm * (n + 1));
+            }
+          } else {
+            for (let n = 0; n < len; n++) {
+              const xn = x[n];
+              const y = b0 * xn + z1;
+              z1 = b1 * xn - a1 * y + z2;
+              z2 = b2 * xn - a2 * y;
+              x[n] = y;
+            }
           }
           if (!Number.isFinite(z1) || Math.abs(z1) < 1e-20) z1 = 0;
           if (!Number.isFinite(z2) || Math.abs(z2) < 1e-20) z2 = 0;
@@ -2906,7 +3087,7 @@ function fitParametricEq(desiredDb, sr, maxBands = 8) {
   const residual = Float64Array.from(desiredDb);
   const scratch = new Float64Array(n);
   const bands = [], curves = [];
-  const clamp2 = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const clamp3 = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const loss = (r, curve) => {
     let sum = 0, count = 0;
     for (let i = 0; i < n; i++) {
@@ -2931,9 +3112,9 @@ function fitParametricEq(desiredDb, sr, maxBands = 8) {
         if (axis === 1 && band.filterType !== "peaking" && !engineHonorsShelfQ) continue;
         for (const direction of [-1, 1]) {
           const trial = { ...band };
-          if (axis === 0) trial.frequency = clamp2(band.frequency * 2 ** (direction * steps[0]), MIN_FREQ, maxFreq);
-          if (axis === 1) trial.Q = clamp2(band.Q * 2 ** (direction * steps[1]), 0.1, 18);
-          if (axis === 2) trial.gain = clamp2(band.gain + direction * steps[2], -BAND_GAIN_LIMIT_DB, BAND_GAIN_LIMIT_DB);
+          if (axis === 0) trial.frequency = clamp3(band.frequency * 2 ** (direction * steps[0]), MIN_FREQ, maxFreq);
+          if (axis === 1) trial.Q = clamp3(band.Q * 2 ** (direction * steps[1]), 0.1, 18);
+          if (axis === 2) trial.gain = clamp3(band.gain + direction * steps[2], -BAND_GAIN_LIMIT_DB, BAND_GAIN_LIMIT_DB);
           const next = evaluate(trial);
           if (next < score - 1e-9) {
             band = trial;
@@ -2959,7 +3140,7 @@ function fitParametricEq(desiredDb, sr, maxBands = 8) {
       if (before - loss(residual) < 1e-5) break;
     }
   }
-  const budget = clamp2(Math.floor(maxBands) || 0, 0, EQ_MAX_BANDS);
+  const budget = clamp3(Math.floor(maxBands) || 0, 0, EQ_MAX_BANDS);
   for (let k = 0; k < budget; k++) {
     if (Math.sqrt(loss(residual)) < 0.08) break;
     const peaks = [];
@@ -2974,7 +3155,7 @@ function fitParametricEq(desiredDb, sr, maxBands = 8) {
         const candidate = refine({
           filterType: "peaking",
           frequency: LOG_FREQS[i],
-          gain: clamp2(residual[i], -BAND_GAIN_LIMIT_DB, BAND_GAIN_LIMIT_DB),
+          gain: clamp3(residual[i], -BAND_GAIN_LIMIT_DB, BAND_GAIN_LIMIT_DB),
           Q
         }, residual);
         if (candidate.score < best.score) best = candidate;
@@ -2986,7 +3167,7 @@ function fitParametricEq(desiredDb, sr, maxBands = 8) {
       const candidate = refine({
         filterType,
         frequency: filterType === "lowshelf" ? 100 : Math.min(1e4, maxFreq),
-        gain: clamp2(residual[edge], -BAND_GAIN_LIMIT_DB, BAND_GAIN_LIMIT_DB),
+        gain: clamp3(residual[edge], -BAND_GAIN_LIMIT_DB, BAND_GAIN_LIMIT_DB),
         Q: Math.SQRT1_2
       }, residual);
       if (candidate.score < best.score) best = candidate;
@@ -3038,9 +3219,6 @@ async function computeAutoEqFit(shapingBands = [], { signal } = {}) {
     bands: res.bands.map((b, i) => ({ ...b, id: `autoeq_${i + 1}_${stamp}`, enabled: true, rationale: "Weighted, smoothed target fit" })),
     stats: res.stats
   };
-}
-async function computeAutoEqBandsForCurrentIem(shapingBands = [], opts = {}) {
-  return (await computeAutoEqFit(shapingBands, opts)).bands;
 }
 var autoEqHeadroomActive = false;
 var headroomDismissedKey = "";
@@ -3531,10 +3709,10 @@ function getPointerCanvasPos(e) {
   const clientY = e.touches ? e.touches[0].clientY : e.clientY;
   return { x: clientX - rect.left, y: clientY - rect.top };
 }
-function findBandNearPoint(pt) {
+function findBandNearPoint(pt, radius = 22) {
   const { padLeft, padTop, plotW, plotH } = getPlotGeometry();
   let best = null;
-  let minDist = 22;
+  let minDist = radius;
   state.bands.forEach((band) => {
     const bx = padLeft + freqToNormX(band.frequency) * plotW;
     const relDb = band.filterType === "lowpass" || band.filterType === "highpass" ? 0 : band.gain;
@@ -3547,21 +3725,48 @@ function findBandNearPoint(pt) {
   });
   return best;
 }
-canvas.addEventListener("mousedown", (e) => {
+var HANDLE_RADIUS_MOUSE = 22;
+var HANDLE_RADIUS_TOUCH = 34;
+var activePointerId = null;
+function endBandDrag(e) {
+  if (draggingBandId === null) return;
+  if (e && e.pointerId !== void 0 && activePointerId !== null && e.pointerId !== activePointerId) return;
+  try {
+    if (activePointerId !== null) canvas.releasePointerCapture(activePointerId);
+  } catch (_) {
+  }
+  draggingBandId = null;
+  activePointerId = null;
+  dragHistoryPushed = false;
+}
+canvas.addEventListener("touchstart", (e) => {
+  if (e.touches.length === 1 && findBandNearPoint(getPointerCanvasPos(e), HANDLE_RADIUS_TOUCH)) e.preventDefault();
+}, { passive: false });
+canvas.addEventListener("pointerdown", (e) => {
+  if (e.pointerType === "mouse" && e.button !== void 0 && e.button !== 0) return;
   const pt = getPointerCanvasPos(e);
-  const hit = findBandNearPoint(pt);
+  const hit = findBandNearPoint(pt, e.pointerType === "touch" ? HANDLE_RADIUS_TOUCH : HANDLE_RADIUS_MOUSE);
   if (hit) {
     state.selectedBandId = hit.id;
     draggingBandId = hit.id;
+    activePointerId = e.pointerId !== void 0 ? e.pointerId : null;
     dragHistoryPushed = false;
+    try {
+      if (activePointerId !== null) canvas.setPointerCapture(activePointerId);
+    } catch (_) {
+    }
+    try {
+      canvas.focus({ preventScroll: true });
+    } catch (_) {
+    }
     renderBandsTable();
     updateActiveBandPillUi();
   }
 });
-canvas.addEventListener("mousemove", (e) => {
+canvas.addEventListener("pointermove", (e) => {
   const pt = getPointerCanvasPos(e);
   const { padLeft, padTop, plotW, plotH } = getPlotGeometry();
-  if (pt.x >= padLeft && pt.x <= padLeft + plotW && pt.y >= padTop && pt.y <= padTop + plotH) {
+  if (e.pointerType !== "touch" && pt.x >= padLeft && pt.x <= padLeft + plotW && pt.y >= padTop && pt.y <= padTop + plotH) {
     hoverMouseCoords = pt;
     const normX = (pt.x - padLeft) / plotW;
     const hoverF = Math.round(normXToFreq(normX));
@@ -3574,11 +3779,12 @@ canvas.addEventListener("mousemove", (e) => {
       cursorEl.classList.remove("hidden");
       cursorEl.textContent = `${hoverF} Hz | Stock: ${stockSpl} dB | Post-EQ: ${postSpl} dB | Filter: ${eqDelta > 0 ? "+" : ""}${eqDelta} dB`;
     }
-  } else {
+  } else if (e.pointerType !== "touch") {
     hoverMouseCoords = null;
     document.getElementById("cursorReadout")?.classList.add("hidden");
   }
   if (draggingBandId) {
+    if (activePointerId !== null && e.pointerId !== void 0 && e.pointerId !== activePointerId) return;
     const normX = (pt.x - padLeft) / plotW;
     const normY = (pt.y - padTop) / plotH;
     const newFreq = Math.round(Math.max(20, Math.min(2e4, normXToFreq(normX))));
@@ -3596,18 +3802,61 @@ canvas.addEventListener("mousemove", (e) => {
       syncWebAudioBiquadNodes();
       updateBandRowInputsInPlace(band);
     }
-  } else {
+  } else if (e.pointerType !== "touch") {
     const hit = findBandNearPoint(pt);
     hoveredBandId = hit ? hit.id : null;
   }
 });
-window.addEventListener("mouseup", () => {
-  draggingBandId = null;
-  dragHistoryPushed = false;
-});
-canvas.addEventListener("mouseleave", () => {
+canvas.addEventListener("pointerup", endBandDrag);
+canvas.addEventListener("pointercancel", endBandDrag);
+canvas.addEventListener("lostpointercapture", endBandDrag);
+canvas.addEventListener("pointerleave", (e) => {
+  if (e.pointerType === "touch") return;
   hoverMouseCoords = null;
   document.getElementById("cursorReadout")?.classList.add("hidden");
+});
+canvas.tabIndex = 0;
+canvas.setAttribute("role", "application");
+canvas.setAttribute("aria-label", "Equalizer graph. Left and right arrows change the selected band frequency, up and down change gain, Page Up and Page Down change Q. Hold Shift for larger steps.");
+var eqLiveRegion = null;
+function announceBand(band) {
+  if (!eqLiveRegion) {
+    eqLiveRegion = document.createElement("div");
+    eqLiveRegion.className = "sr-only";
+    eqLiveRegion.setAttribute("role", "status");
+    eqLiveRegion.setAttribute("aria-live", "polite");
+    canvas.insertAdjacentElement("afterend", eqLiveRegion);
+  }
+  const n = state.bands.indexOf(band) + 1;
+  eqLiveRegion.textContent = `Band ${n}, ${band.filterType}, ${band.frequency} hertz, ${band.gain} decibels, Q ${band.Q}`;
+}
+canvas.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const band = state.bands.find((b) => b.id === state.selectedBandId);
+  if (!band) return;
+  const pass = band.filterType === "lowpass" || band.filterType === "highpass";
+  const clampTo = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const dir = e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "PageUp" ? 1 : -1;
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+    beginManualEdit();
+    band.frequency = Math.round(clampTo(band.frequency * Math.pow(2, dir * (e.shiftKey ? 1 / 6 : 1 / 24)), 20, 2e4));
+  } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+    if (pass) {
+      e.preventDefault();
+      return;
+    }
+    beginManualEdit();
+    band.gain = Number(clampTo(band.gain + dir * (e.shiftKey ? 2 : 0.5), -BAND_GAIN_LIMIT_DB, BAND_GAIN_LIMIT_DB).toFixed(1));
+  } else if (e.key === "PageUp" || e.key === "PageDown") {
+    beginManualEdit();
+    band.Q = Number(clampTo(band.Q + dir * (e.shiftKey ? 1 : 0.2), 0.1, 18).toFixed(2));
+  } else {
+    return;
+  }
+  e.preventDefault();
+  syncWebAudioBiquadNodes();
+  updateBandRowInputsInPlace(band);
+  announceBand(band);
 });
 canvas.addEventListener("wheel", (e) => {
   const pt = getPointerCanvasPos(e);
@@ -3899,106 +4148,142 @@ function updateApoPreviewUi() {
   const pre = document.getElementById("apoLivePreview");
   if (pre) pre.textContent = getEqualizerApoString();
 }
+function errorVsTargetRms(bands) {
+  const sr = currentSampleRate();
+  const trig = getGridTrig(sr);
+  const eq = new Float64Array(NUM_FREQ_POINTS);
+  const tmp = new Float64Array(NUM_FREQ_POINTS);
+  for (const b of bands) {
+    if (!b.enabled) continue;
+    writeBandMagnitudeDb(tmp, b, sr, trig);
+    for (let i = 0; i < eq.length; i++) eq[i] += tmp[i];
+  }
+  let s = 0, c = 0;
+  for (let i = 0; i < NUM_FREQ_POINTS; i++) {
+    const f = LOG_FREQS[i];
+    if (f < 100 || f > 1e4) continue;
+    const e = stockIemSplArray[i] + eq[i] - targetSplArray[i];
+    s += e * e;
+    c++;
+  }
+  return Math.sqrt(s / Math.max(1, c));
+}
+var aiRun = null;
+var AI_TIMEOUT_MS = 45e3;
 async function runAiController() {
   const btn = document.getElementById("btnRunAiController");
   const label = document.getElementById("aiBtnLabel");
-  const promptText = document.getElementById("aiPromptInput").value.trim();
+  const summaryEl = document.getElementById("aiSummaryText");
+  const idleLabel = "Generate & Apply Parametric EQ";
+  if (aiRun) {
+    aiRun.cancelled = true;
+    aiRun.controller.abort();
+    return;
+  }
+  const promptText = document.getElementById("aiPromptInput").value.trim().slice(0, 600);
+  recomputeAcousticCurves();
+  const errBefore = errorVsTargetRms(state.bands);
   btn.disabled = true;
   label.textContent = "Computing Parametric Biquad Filters...";
-  const octaveDeltas = ISO_OCTAVES.map((oct) => {
-    let idx = 0, minD = Infinity;
-    for (let i = 0; i < NUM_FREQ_POINTS; i++) {
-      const d = Math.abs(LOG_FREQS[i] - oct.freq);
-      if (d < minD) {
-        minD = d;
-        idx = i;
+  try {
+    const octaveDeltas = ISO_OCTAVES.map((oct) => {
+      let idx = 0, minD = Infinity;
+      for (let i = 0; i < NUM_FREQ_POINTS; i++) {
+        const d = Math.abs(LOG_FREQS[i] - oct.freq);
+        if (d < minD) {
+          minD = d;
+          idx = i;
+        }
       }
-    }
-    const delta = Number((stockIemSplArray[idx] - targetSplArray[idx]).toFixed(1));
-    return `${oct.label}Hz:${delta > 0 ? "+" : ""}${delta}dB`;
-  }).join(", ");
-  const ltasSummary = state.ltasBands.map((b) => `${b.label}Hz:${b.db}dB`).join(", ");
-  let aiResult = null;
-  if (state.apiKey.trim()) {
-    try {
-      const messages = [
-        {
-          role: "system",
-          content: 'You are an expert acoustic DSP engineer. Return ONLY valid JSON with keys: {"acousticAnalysis": string, "recommendedPreampDb": number, "bands": [{"frequency": number, "gain": number, "Q": number, "filterType": "peaking"|"lowshelf"|"highshelf"|"lowpass"|"highpass", "rationale": string}]}.'
-        },
-        {
-          role: "user",
-          content: `User Prompt: "${promptText}"
+      const delta = Number((stockIemSplArray[idx] - targetSplArray[idx]).toFixed(1));
+      return `${oct.label}Hz:${delta > 0 ? "+" : ""}${delta}dB`;
+    }).join(", ");
+    const ltasSummary = state.ltasBands.map((b) => `${b.label}Hz:${b.db}dB`).join(", ");
+    let aiResult = null;
+    let notice = "";
+    if (state.apiKey.trim()) {
+      const run = { controller: new AbortController(), cancelled: false };
+      aiRun = run;
+      label.textContent = "Asking the model... (click to cancel)";
+      btn.disabled = false;
+      const timer = setTimeout(() => run.controller.abort(), AI_TIMEOUT_MS);
+      try {
+        const messages = [
+          {
+            role: "system",
+            content: 'You are an expert acoustic DSP engineer. Return ONLY valid JSON with keys: {"acousticAnalysis": string, "recommendedPreampDb": number, "bands": [{"frequency": number, "gain": number, "Q": number, "filterType": "peaking"|"lowshelf"|"highshelf"|"lowpass"|"highpass", "rationale": string}]}.'
+          },
+          {
+            role: "user",
+            // JSON.stringify keeps quotes and newlines in the user's text from breaking out of the field.
+            content: `User Prompt: ${JSON.stringify(promptText)}
 Target: ${getTargetLabel()} (Tilt: ${state.targetTiltDbPerOct} dB/oct, Bass Shelf: +${state.targetBassShelfDb} dB)
 IEM vs Target Error by Octave: [${octaveDeltas}]
 Loaded Track LTAS: [${ltasSummary}]`
+          }
+        ];
+        const resp = await fetch(state.apiEndpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Authorization": `Bearer ${state.apiKey.trim()}` },
+          body: JSON.stringify({ model: state.modelId, messages, temperature: 0.2, max_tokens: 4096 }),
+          signal: run.controller.signal
+        });
+        if (!resp.ok) {
+          const errText = await resp.text();
+          throw new Error(`HTTP ${resp.status}: ${errText.slice(0, 200)}`);
         }
-      ];
-      const resp = await fetch(state.apiEndpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${state.apiKey.trim()}`
-        },
-        body: JSON.stringify({
-          model: state.modelId,
-          messages,
-          temperature: 0.2,
-          max_tokens: 4096
-        })
-      });
-      if (!resp.ok) {
-        const errText = await resp.text();
-        throw new Error(`HTTP ${resp.status}: ${errText.slice(0, 200)}`);
-      }
-      const data = await resp.json();
-      let raw = data.choices?.[0]?.message?.content || "";
-      raw = raw.replace(/<think>[\s\S]*?<\/think>/g, "").replace(/```json|```/g, "").trim();
-      const start = raw.indexOf("{"), end = raw.lastIndexOf("}");
-      aiResult = JSON.parse(raw.slice(start, end + 1));
-    } catch (err) {
-      if (!state.useFallback) {
-        document.getElementById("aiSummaryText").textContent = `API Error: ${err.message}. Enable Built-In Acoustic Target Solver Fallback in AI Config.`;
-        btn.disabled = false;
-        label.textContent = "Generate & Apply Parametric EQ";
-        return;
+        const data = await resp.json();
+        let raw = data.choices?.[0]?.message?.content || "";
+        raw = raw.replace(/<think>[\s\S]*?<\/think>/g, "").replace(/```json|```/g, "").trim();
+        const start = raw.indexOf("{"), end = raw.lastIndexOf("}");
+        if (start < 0 || end < start) throw new Error("the reply was not JSON");
+        const parsed = JSON.parse(raw.slice(start, end + 1));
+        const { bands, dropped } = sanitizeAiBands(parsed.bands, {
+          types: FILTER_TYPES.map((t) => t.value),
+          maxBands: EQ_MAX_BANDS,
+          gainLimit: BAND_GAIN_LIMIT_DB
+        });
+        if (!bands.length) throw new Error("the model returned no usable filters");
+        const said = typeof parsed.acousticAnalysis === "string" && parsed.acousticAnalysis.trim() ? parsed.acousticAnalysis.trim().slice(0, 1500) : "Model-generated parametric EQ.";
+        aiResult = { acousticAnalysis: said + (dropped ? ` (${dropped} invalid filter${dropped === 1 ? "" : "s"} from the model ignored.)` : ""), bands };
+      } catch (err) {
+        if (run.cancelled) {
+          showToast("Cancelled");
+          return;
+        }
+        if (err && err.name === "AbortError") notice = `The model did not answer within ${AI_TIMEOUT_MS / 1e3} seconds.`;
+        else if (err && err.name === "TypeError") notice = "The model endpoint could not be reached (network error, or the server blocks browser requests).";
+        else notice = `The model request failed: ${err && err.message ? err.message : err}.`;
+        if (!state.useFallback) {
+          summaryEl.textContent = `${notice} Enable the built-in solver fallback in AI Config to use it automatically.`;
+          return;
+        }
+      } finally {
+        clearTimeout(timer);
+        aiRun = null;
+        btn.disabled = true;
+        label.textContent = "Computing Parametric Biquad Filters...";
       }
     }
-  }
-  if (!aiResult) {
-    await new Promise((r) => setTimeout(r, 280));
-    const lower = promptText.toLowerCase();
-    const shaping = [];
-    const shape = (filterType, frequency, gain, Q) => shaping.push({
-      filterType,
-      frequency,
-      gain: Math.max(-BAND_GAIN_LIMIT_DB, Math.min(BAND_GAIN_LIMIT_DB, gain)),
-      Q
-    });
-    if (lower.includes("sub-bass") || lower.includes("warm")) {
-      const match = lower.match(/([+-]?\d+(?:\.\d+)?)\s*db/);
-      shape("lowshelf", 75, (match ? parseFloat(match[1]) : 2.5) * 0.5, 0.71);
+    if (!aiResult) {
+      const intent = parsePromptIntent(promptText);
+      const { bands: fitted } = await computeAutoEqFit(intent.shaping);
+      const iemTitle = state.selectedIemKey === "custom" ? state.customIemName : BUILTIN_IEM_PROFILES[state.selectedIemKey]?.name || "Selected IEM";
+      let text = `Fitted ${fitted.length} band${fitted.length === 1 ? "" : "s"} for ${iemTitle} to ${getTargetLabel()}`;
+      text += intent.understood.length ? `, shaped by your request: ${intent.understood.join("; ")}.` : ".";
+      if (promptText && !intent.understood.length) text += ' No tonal request was recognized in your prompt, so this is a plain target match. Try something like "less harsh at 4.5 kHz, warmer bass".';
+      if (intent.unrecognized.length) text += ` Not understood: ${intent.unrecognized.map((c) => `"${c}"`).join(", ")}.`;
+      if (notice) text = `${notice} Used the built-in solver instead. ${text}`;
+      aiResult = { acousticAnalysis: text, bands: fitted };
     }
-    if (lower.includes("mud") || lower.includes("bloat") || lower.includes("240") || lower.includes("250")) shape("peaking", 235, -1.8, 1.3);
-    if (lower.includes("sibilan") || lower.includes("glare") || lower.includes("4.5k") || lower.includes("4k") || lower.includes("harsh")) shape("peaking", 4550, -3.2, 3.2);
-    if (lower.includes("vocal") || lower.includes("forward")) shape("peaking", 2050, 1.8, 1.5);
-    if (lower.includes("air") || lower.includes("11k")) shape("highshelf", 11200, 2.4, 0.71);
-    const baseBands = await computeAutoEqBandsForCurrentIem(shaping);
-    const iemTitle = state.selectedIemKey === "custom" ? state.customIemName : BUILTIN_IEM_PROFILES[state.selectedIemKey]?.name || "Selected IEM";
-    aiResult = {
-      acousticAnalysis: `Generated ${baseBands.length}-band profile for ${iemTitle} matched to ${getTargetLabel()} (Tilt: ${state.targetTiltDbPerOct} dB/oct, Bass Shelf: +${state.targetBassShelfDb} dB). Applied ${shaping.length} recognized prompt adjustment(s).`,
-      bands: baseBands
-    };
-  }
-  if (aiResult && Array.isArray(aiResult.bands)) {
     pushEqHistory();
-    state.bands = aiResult.bands.slice(0, 10).map((b, i) => ({
+    state.bands = aiResult.bands.slice(0, EQ_MAX_BANDS).map((b, i) => ({
       id: `ai_${i + 1}_${Date.now()}`,
       enabled: true,
-      filterType: FILTER_TYPES.some((t) => t.value === b.filterType) ? b.filterType : "peaking",
-      frequency: Math.round(Math.max(20, Math.min(2e4, Number(b.frequency) || 1e3))),
-      gain: Number(Math.max(-BAND_GAIN_LIMIT_DB, Math.min(BAND_GAIN_LIMIT_DB, Number(b.gain) || 0)).toFixed(1)),
-      Q: Number(Math.max(0.1, Math.min(18, Number(b.Q) || 1)).toFixed(2)),
+      filterType: b.filterType,
+      frequency: b.frequency,
+      gain: b.gain,
+      Q: b.Q,
       rationale: b.rationale || "AI parametric filter"
     }));
     state.selectedBandId = state.bands[0]?.id || "b1";
@@ -4006,11 +4291,17 @@ Loaded Track LTAS: [${ltasSummary}]`
     updateAbButtonUi();
     syncWebAudioBiquadNodes();
     renderBandsTable();
-    document.getElementById("aiSummaryText").textContent = aiResult.acousticAnalysis;
+    const errAfter = errorVsTargetRms(state.bands);
+    summaryEl.textContent = `${aiResult.acousticAnalysis} Distance from target: ${errBefore.toFixed(1)} to ${errAfter.toFixed(1)} dB RMS (100 Hz-10 kHz).`;
     showToast("Applied new AI parametric EQ curve");
+  } catch (err) {
+    console.error("[AI] failed", err);
+    summaryEl.textContent = `Could not generate EQ: ${err && err.message ? err.message : err}`;
+  } finally {
+    aiRun = null;
+    btn.disabled = false;
+    label.textContent = idleLabel;
   }
-  btn.disabled = false;
-  label.textContent = "Generate & Apply Parametric EQ";
 }
 var EQ_HISTORY_MAX = 30;
 var MANUAL_EDIT_COALESCE_MS = 700;
@@ -4782,17 +5073,17 @@ function buildWaveletGraphicEq(bands, preampDb, sr) {
 }
 var EASY_EFFECTS_TYPES = { peaking: "Bell", lowshelf: "Lo-shelf", highshelf: "Hi-shelf", lowpass: "Lo-pass", highpass: "Hi-pass" };
 function buildEasyEffectsPreset(bands, preampDb) {
-  const clamp2 = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const clamp3 = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const makeChannel = () => {
     const ch = {};
     bands.forEach((b, i) => {
       const pass = b.filterType === "lowpass" || b.filterType === "highpass";
       ch[`band${i}`] = {
-        frequency: Number(clamp2(b.frequency, 20, 2e4).toFixed(1)),
+        frequency: Number(clamp3(b.frequency, 20, 2e4).toFixed(1)),
         gain: pass ? 0 : Number(Number(b.gain).toFixed(2)),
         mode: "APO (DR)",
         mute: !b.enabled,
-        q: Number(clamp2(b.Q, 0.1, 18).toFixed(3)),
+        q: Number(clamp3(b.Q, 0.1, 18).toFixed(3)),
         slope: "x1",
         solo: false,
         type: EASY_EFFECTS_TYPES[b.filterType] || "Bell",
