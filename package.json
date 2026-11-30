@@ -1,0 +1,18 @@
+{
+  "name": "sonadsp",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:css": "node scripts/build-css.mjs",
+    "build:dropin": "esbuild js/app.js --bundle --format=esm --outfile=dropin/app.js --log-level=warning",
+    "csp:hash": "node scripts/csp-hash.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "test:e2e": "node scripts/run-e2e.mjs",
+    "test:all": "npm test && npm run test:e2e"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "jsdom": "^31.0.1",
+    "tailwindcss": "^3.4.19"
+  }
+}

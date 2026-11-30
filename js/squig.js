@@ -72,6 +72,7 @@ export function parsePhoneBook(json, site) {
       files.forEach((file, i) => {
         let variant = suffixes[i] || '';
         if (!variant && files.length > 1 && i > 0) variant = file;   // no suffix given: fall back to the file name
+        variant = variant.replace(/^\(\s*(.*?)\s*\)$/, '$1');           // sites often write "(mode: x)" themselves; we add the brackets
         entries.push({
           provider: 'squig', siteId: site.id, source: site.label, rig: site.rig, ear: site.ear,
           brand, model, variant, file,

@@ -16,8 +16,9 @@
 5. [Controls and Keyboard Shortcuts](#controls-and-keyboard-shortcuts)
 6. [Local Development](#local-development)
 7. [Project Structure](#project-structure)
-8. [Acknowledgments](#acknowledgments)
-9. [License](#license)
+8. [Engineering Notes](#engineering-notes)
+9. [Acknowledgments](#acknowledgments)
+10. [License](#license)
 
 ---
 
@@ -33,7 +34,7 @@ To guarantee that the plotted transfer curve, the real-time audition engine, the
 
 ### 1. Unified RBJ Biquad Math and Custom `AudioWorklet` Engine
 * **Single Source of Truth:** The interactive frequency response graph, real-time audio processor, coordinate-descent AutoEQ solver, and Impulse Response (IR) exporter all share the exact same biquad transfer function calculations.
-* **True Shelf-$Q$ AudioWorklet (`sona-eq`):** Dynamically compiles and loads a stereo **Transposed Direct Form II (TDF-II)** `AudioWorkletProcessor` with 16 ms exponential parameter smoothing ($\tau = 0.016\text{ s}$). Shelf $Q$ and linear pass-filter $Q$ behave identically in both the visual plot and the audio output.
+* **True Shelf-$Q$ AudioWorklet (`sona-eq`):** Dynamically compiles and loads a stereo **Transposed Direct Form II (TDF-II)** `AudioWorkletProcessor` with 16 ms exponential parameter smoothing ($\tau = 0.016\text{ s}$). Shelf $Q$ and linear pass-filter $Q$ behave identically in both the visual plot and the audio output. Low-pass and high-pass bands crossfade between filtered and dry audio when enabled, disabled or bypassed, so toggling them no longer clicks (previously the waveform was swapped in a single sample).
 * **Graceful Native Fallback:** If `AudioWorklet` is blocked or unavailable, SonaDSP automatically falls back to a native `BiquadFilterNode` chain, converts low-pass/high-pass linear $Q$ via $20 \log_{10}(Q)$, and locks the plotted shelf slope so the visual graph remains strictly accurate to the audible filter chain.
 
 ### 2. AutoEq + Squig.link Libraries, Published Targets, and IEM-as-Target Workbench
@@ -58,8 +59,8 @@ To guarantee that the plotted transfer curve, the real-time audition engine, the
 
   Two settings sit beside the **AutoEQ to Target** button: **Bands** (2-10) and **Treble** (*Gentle*, *Off* leaves everything above about 10 kHz alone, *Full* fits the top end as measured). The toast after a solve reports the band count and the error before and after (RMS, 100 Hz-10 kHz). On synthetic noisy inputs this replaces the old behaviour of filling measurement noise with $Q$ 6-18 bands (for example, noise alone now yields 0 bands instead of 8) and cuts the headroom cost of treble artefacts. The file importers (GraphicEQ, impulse response) still use the exact, unweighted fitter, because there the input is the response the user wants.
 * **Natural-Language AI Acoustic Controller:**
-  * **LLM API Mode:** Connects to any OpenAI-compatible chat completions endpoint (`gpt-4o`, local Ollama, LM Studio, etc.). Transmits the user prompt, active target parameters, 10-band ISO octave target error deltas, and the loaded audio track's **Long-Term Average Spectrum (LTAS)** to generate context-aware parametric filters with per-band engineering rationales.
-  * **Offline Acoustic Solver Fallback:** Operates without an API key by parsing natural-language descriptors (*"warm sub-bass"*, *"remove 240Hz mud"*, *"tame 4.5kHz glare"*, *"forward vocals"*, *"11kHz air"*) into target-shaping filters before running the local coordinate-descent optimizer.
+  * **LLM API Mode:** Connects to any OpenAI-compatible chat completions endpoint (`gpt-4o`, local Ollama, LM Studio, etc.). Transmits the prompt (sent as an escaped JSON string), active target parameters, 10-band ISO octave target error deltas, and the loaded track's **Long-Term Average Spectrum (LTAS)**. The reply is validated band by band: invalid, out-of-range or unknown-type filters are dropped and counted rather than coerced. Requests time out after 45 seconds, and clicking the button again cancels one in flight. If the request fails, the summary says why; with the built-in solver fallback enabled it then continues offline, otherwise the bands are left untouched.
+  * **Offline Acoustic Solver Fallback:** Operates without an API key. `js/intent.js` reads the prompt by whole words and phrases (*"warm sub-bass"*, *"remove 240Hz mud"*, *"tame 4.5kHz glare"*, *"forward vocals"*, *"11kHz air"*, *"cut 3 kHz by 4 dB"*), shapes the target accordingly, then fits it with the AutoEQ solver. It understands direction (*"less warm"* cuts, *"warmer"* boosts, *"not enough bass"* boosts, *"no sibilance"* cuts), intensity (*slightly*, *a lot*), explicit frequencies only when they carry a unit (*"14k"* is 14 kHz, never 4 kHz; a bare *"2500"* is ignored), and explicit dB amounts. The summary lists what was understood and what was not, instead of silently ignoring text, and reports the distance from the target before and after (RMS, 100 Hz-10 kHz).
 
 ### 4. Real-Time Audition Studio and Binary Container Inspector
 * **Built-In Test Signals and Custom Tracks:** Audition filters using a synthesized stereo **Reference Groove**, calibrated **Pink Noise** ($-3\text{ dB/octave}$), or local audio files via file picker or drag-and-drop (`.mp3`, `.wav`, `.flac`, `.ogg`, `.opus`, `.m4a`, `.aac`, `.aiff`).
@@ -119,8 +120,9 @@ Because `LOG_FREQS` is logarithmically spaced, an unweighted mean over the grid 
 
 | Input / Shortcut | Action |
 | :--- | :--- |
-| **Drag Band Handle (Canvas)** | Adjust band **Frequency** ($20\text{ Hz} - 20\text{ kHz}$) and **Gain** ($\pm 15\text{ dB}$) in real time |
+| **Drag Band Handle (Canvas)** | Adjust band **Frequency** ($20\text{ Hz} - 20\text{ kHz}$) and **Gain** ($\pm 15\text{ dB}$) in real time. Works with mouse, touch and pen (touch has a larger grab radius, and only a touch that starts on a handle blocks page scrolling) |
 | **Mouse Wheel on Band Handle** | Fine-tune filter **$Q$ factor** ($0.10 - 18.00$) in $\pm 0.20$ increments |
+| **Keyboard on the graph** | `Tab` to focus the graph, then **Left/Right** = frequency, **Up/Down** = gain, **Page Up/Down** = $Q$ for the selected band (`Shift` = larger steps). Changes are announced to screen readers. On touch devices, edit $Q$ in the band table |
 | **`B`** | Toggle instant **EQ Active [A] / Bypass Flat [B]** comparison |
 | **`[`** | Set A-B loop start point (**A**) at the current playhead position |
 | **`]`** | Set A-B loop end point (**B**) at the current playhead position |
@@ -132,21 +134,26 @@ Because `LOG_FREQS` is logarithmically spaced, an unweighted mean over the grid 
 
 ## Local Development
 
-SonaDSP is a static, zero-build web application. Run it locally using any static HTTP server so `AudioWorklet` and `fetch` requests operate without `file://` CORS restrictions:
+SonaDSP runs as plain static files: **there is no build step to run the app.** Use any static HTTP server so `AudioWorklet`, ES modules and `fetch` work without `file://` restrictions:
 
 ```bash
-# Clone the repository
 git clone https://github.com/treasure7788/SonaDSP.git
 cd SonaDSP
-
-# Option 1: Python 3 built-in HTTP server
-python3 -m http.server 8080
-
-# Option 2: Node.js serve
-npx serve .
+python3 -m http.server 8080      # or: npx serve .
 ```
 
-Open `http://localhost:8080` in any modern Chromium, Firefox, or Safari browser.
+Open `http://localhost:8080` in any modern Chromium, Firefox or Safari browser.
+
+Node is only needed to develop. After `npm install`:
+
+| Command | What it does |
+| :--- | :--- |
+| `npm run build:css` | Recompiles Tailwind and inlines the result into `index.html`. Run it after adding or changing utility classes. |
+| `npm run build:dropin` | Bundles `js/` into the single file `dropin/app.js`. |
+| `npm run csp:hash` | Prints the hash for the inline theme script (needed only if you edit that script). |
+| `npm test` | Unit tests (Node's built-in runner). |
+| `npm run test:e2e` | Boots the real app in jsdom against a mocked Squig.link and a fake LLM endpoint. |
+| `npm run test:all` | Both. |
 
 ---
 
@@ -154,29 +161,44 @@ Open `http://localhost:8080` in any modern Chromium, Firefox, or Safari browser.
 
 ```text
 SonaDSP/
-├── index.html            # Application layout, modals, dual-axis canvas
-├── css/style.css         # Material You tokens and Tailwind colour bridge
+├── index.html              # Layout, modals, Content-Security-Policy, inlined compiled Tailwind CSS
+├── css/style.css           # Material You tokens and the Tailwind colour bridge
 ├── js/
-│   ├── app.js            # DSP engine, AudioWorklet, AutoEq indexer, solvers, importers, UI state
-│   ├── solver.js         # AutoEQ fitter: smoothing, weighting, limits, pruning, async (pure, unit-tested)
-│   ├── squig.js          # Squig.link client: phone-book parsing, fetching, resampling (pure, unit-tested)
-│   └── targets-data.js   # Published target curves (AutoEq targets/, MIT)
-├── tests/
-│   ├── data-layer.test.mjs   # Unit tests for squig.js and the target data
-│   ├── solver.test.mjs       # Unit tests for solver.js (independent RBJ evaluator)
-│   └── e2e/                  # jsdom end-to-end tests with a mocked squig.link
-├── package.json          # Test scripts only; the app itself has no build step
+│   ├── app.js              # UI, state, audio graph, canvas, AutoEq indexer, session and sharing
+│   ├── constants.js        # Shared limits (band count, gain range)
+│   ├── biquad.js           # RBJ coefficients: the single source of truth (also injected into the worklet)
+│   ├── worklet.js          # AudioWorklet EQ engine and its module-source builder
+│   ├── solver.js           # AutoEQ fitter: smoothing, weighting, limits, pruning, async
+│   ├── intent.js           # Prompt parser for the offline AI fallback, plus LLM output validation
+│   ├── squig.js            # Squig.link client: phone-book parsing, fetching, resampling
+│   ├── targets-data.js     # Published target curves (AutoEq targets/, MIT)
+│   ├── audio-info.js       # Container-header parsing (WAV, FLAC, MP3, AAC, Ogg, AIFF, MP4)
+│   ├── export.js           # Equalizer APO, CamillaDSP, Easy Effects, Wavelet, DSP JSON, impulse-response WAV
+│   └── import.js           # The matching importers
+├── dropin/app.js           # Generated single-file bundle of js/ (see Deployment)
+├── scripts/                # build-css, csp-hash, run-e2e
+├── src/tailwind.css        # Tailwind entry for the build
+├── tests/                  # Unit tests, golden fixtures, and e2e/ (jsdom end-to-end tests)
+├── package.json            # Dev scripts only
 ├── LICENSE
 └── README.md
 ```
 
-### Tests
+Everything except `app.js` is pure (no DOM), which is what makes it unit-testable. The pure modules were split out of `app.js` verbatim; `tests/modules.golden.test.mjs` pins their behaviour against outputs recorded from the code before the split.
 
-```bash
-npm install        # dev dependencies for the tests only (jsdom, esbuild)
-npm test           # unit tests (Node's built-in runner, no dependencies)
-npm run test:e2e   # boots the real app in jsdom against a mocked squig.link
-```
+### Deployment
+
+Deploy `index.html`, `css/` and `js/` as they are. If you prefer one script file, deploy `dropin/app.js` as `js/app.js` instead (rebuild it with `npm run build:dropin` after changing anything in `js/`). The compiled stylesheet is inside `index.html`, so there is no separate CSS asset to forget.
+
+---
+
+## Engineering Notes
+
+* **No runtime CDN script.** Tailwind used to compile in the browser from a third-party script. It is now compiled ahead of time into a 19 KB stylesheet inlined in `index.html`. `tests/build.test.mjs` fails if that stylesheet is stale or if a class has no rule, so forgetting `npm run build:css` cannot ship unnoticed.
+* **Content-Security-Policy.** `index.html` carries a CSP that allows scripts only from this origin (plus `blob:` for the AudioWorklet and one hashed inline snippet), forbids `eval` and inline handlers, and limits network access to `https:` and `localhost` (for Ollama / LM Studio). `tests/csp.test.mjs` checks the policy against what the code actually does. If the browser ever blocks something, the app shows what was blocked; deleting the `<meta http-equiv="Content-Security-Policy">` tag rolls the policy back.
+* **API key.** Held in memory only by default. An opt-in checkbox in AI Config remembers it in this browser's `localStorage` (unencrypted, and the UI says so). It is never part of the saved session, a preset or a share link.
+* **Idle rendering.** The graph used to be redrawn 60 times a second forever. It is now redrawn every frame while audio plays or a band is dragged, immediately when anything changes (input, resize, theme, hover), and otherwise 4 times a second as a safety net.
+* **Honest limits.** CSP enforcement and visual appearance can only be verified in a real browser; the test suite runs in jsdom, which enforces neither.
 
 ---
 

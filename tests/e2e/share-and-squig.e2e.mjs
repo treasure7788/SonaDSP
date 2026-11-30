@@ -1,0 +1,58 @@
+import { boot, tick, calls } from './harness.mjs';
+import assert from 'node:assert/strict';
+let pass=0, fail=0; const ok=(c,m)=>{ if(c){pass++;console.log('  ok  ',m);} else {fail++;console.log('  FAIL',m);} };
+const click=(w,el)=>el.dispatchEvent(new w.MouseEvent('click',{bubbles:true}));
+
+console.log('1) Boot');
+let { w, errors, d } = await boot();
+ok(errors.length===0, `no runtime errors at boot ${errors.length?JSON.stringify(errors):''}`);
+const sel = d.getElementById('targetSelect');
+ok(!!sel.querySelector('optgroup[data-real-targets]'), 'published-targets group present');
+ok(sel.querySelectorAll('optgroup[data-real-targets] option').length===8, '8 published targets listed');
+ok(sel.value==='real:harman_ie_2019', `default target is real Harman IE 2019 (got ${sel.value})`);
+ok(d.querySelector('#targetSelect option[value="jm1"]').textContent.includes('(approx.)'), 'legacy JM-1 labelled approx.');
+ok(d.getElementById('tiltSlider').value==='0' && d.getElementById('bassShelfSlider').value==='0', 'tilt/bass default to 0 for published target');
+
+console.log('2) Squig tab: load, search, load FR');
+click(w, d.getElementById('btnToggleAutoEqPopover')); 
+click(w, d.getElementById('tabSquig')); await tick(150);
+ok(!d.getElementById('squigPanel').classList.contains('hidden'), 'squig panel visible');
+ok(d.querySelectorAll('#autoEqPopover [data-pane="autoeq"].hidden').length===3, 'AutoEq pane hidden');
+const st = d.getElementById('squigStatus').textContent;
+ok(/3 measurements from 2 of 1\d sites|3 measurements from 2 of \d+ sites/.test(st), `status: "${st}"`);
+ok(d.getElementById('btnSquigRetry')!==null, 'retry button shown for unreachable sites');
+const inp = d.getElementById('squigSearchInput'); inp.value='variations'; inp.dispatchEvent(new w.Event('input',{bubbles:true})); await tick(200);
+const rows = d.querySelectorAll('#squigResultsBox button[data-mode="fr"]');
+ok(rows.length===1, 'search finds exactly "Moondrop Variations"');
+click(w, rows[0]); await tick(150);
+ok(d.getElementById('activeIemTitleBadge').textContent.includes('Moondrop Variations'), `IEM badge: ${d.getElementById('activeIemTitleBadge').textContent}`);
+ok(d.getElementById('iemSelect').value==='custom' && d.querySelector('#iemSelect option[value="custom"]').textContent.startsWith('Squig:'), 'IEM select shows Squig: entry');
+ok(d.getElementById('btnLoadOfficialAutoEqPeq').classList.contains('hidden'), 'AutoEq official-PEQ button hidden for squig data');
+ok(calls.includes('https://squig.link/data/Moondrop%20Variations%20L.txt') && calls.includes('https://squig.link/data/Moondrop%20Variations%20R.txt'), 'fetched both L and R');
+
+console.log('3) Rig mismatch hint (5128 measurement vs 711-type Harman target)');
+ok(d.getElementById('rigHint')?.classList.contains('hidden'), 'no hint for rig-unknown squig site');
+inp.value='hexa'; d.getElementById('squigSiteSelect').value='all'; inp.dispatchEvent(new w.Event('input',{bubbles:true})); await tick(200);
+click(w, d.getElementById('btnToggleAutoEqPopover')); if (d.getElementById('autoEqPopover').classList.contains('hidden')) click(w, d.getElementById('btnToggleAutoEqPopover'));
+const hexa = d.querySelector('#squigResultsBox button[data-mode="fr"]'); click(w, hexa); await tick(150);
+const hint = d.getElementById('rigHint');
+ok(hint && !hint.classList.contains('hidden') && /5128/.test(hint.textContent) && /711/.test(hint.textContent), `rig hint shown: ${hint?.textContent.slice(0,60)}...`);
+sel.value='real:df_gras_kemar'; sel.dispatchEvent(new w.Event('change',{bubbles:true})); await tick(); 
+ok(d.getElementById('rigHint').classList.contains('hidden') === false, 'hint persists for kemar target too (still mismatched)');
+sel.value='jm1'; sel.dispatchEvent(new w.Event('change',{bubbles:true})); await tick();
+ok(d.getElementById('rigHint').classList.contains('hidden'), 'hint clears when target rig is unknown (approx target)');
+
+console.log('4) Squig as target, share link round trip');
+sel.value='real:harman_ie_2019'; sel.dispatchEvent(new w.Event('change',{bubbles:true})); await tick();
+click(w, d.getElementById('btnToggleAutoEqPopover'));
+inp.value='variations'; inp.dispatchEvent(new w.Event('input',{bubbles:true})); await tick(200);
+click(w, d.querySelector('#squigResultsBox button[data-mode="target"]')); await tick(150);
+ok(sel.value==='iem:custom' && d.querySelector('#targetSelect option[value="iem:custom"]').textContent.startsWith('Target: Moondrop Variations'), 'squig measurement set as target');
+click(w, d.getElementById('btnCopyShareLinkBar')); await tick(100);
+const hash = w.location.hash.slice(1);
+ok(hash.startsWith('s='), 'share hash written');
+const payload = JSON.parse(Buffer.from(hash.slice(2).replace(/-/g,'+').replace(/_/g,'/'),'base64').toString('utf8'));
+ok(payload.t==='iem:custom' && payload.ta?.[0]==='sq' && payload.ta[1]==='squig' && payload.ta[2]==='Moondrop Variations', `payload carries target source: ${JSON.stringify(payload.ta)}`);
+ok(payload.sq?.[0]==='hangout-5128', `payload carries IEM source: ${JSON.stringify(payload.sq)}`);
+globalThis.__hash = hash; globalThis.__payload = payload;
+console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail?1:0);
